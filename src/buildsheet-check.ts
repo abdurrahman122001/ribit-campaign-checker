@@ -1,0 +1,271 @@
+// Checks a build-sheet workbook (one tab per campaign) against Ribit: each
+// tab is linked to its Ribit campaign through the campaigns list, then the
+// tab's values are compared with that campaign's details page.
+
+import type { Page } from 'playwright';
+import { openPage } from './browser.js';
+import { readValue, type BuildSheetTab, type SheetSource } from './buildsheet.js';
+import { compareValues, normalizeText, type FieldType } from './compare.js';
+import type { Config } from './config.js';
+
+const CAMPAIGNS_URL = 'https://app.ribit.ai/campaigns';
+
+/**
+ * Build-sheet fields and where Ribit's details page shows them. The Ribit
+ * side is "Section > Label" as printed on view-campaign-details pages.
+ */
+// Campaign Name is not compared or shown: it is only used to find the tab's
+// Ribit campaign (see matchTab).
+// A Ribit side ending in "*" matches the label by its start: Ribit writes
+// "Monday (30)", with the drops per interval in brackets. Days with no drops
+// are left off Ribit's page, so a missing day counts as empty (not scheduled).
+const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+export const BUILD_SHEET_FIELDS: { name: string; sheet: SheetSource; ribit: string; type: FieldType; emptyWhenMissing?: boolean }[] = [
+  { name: 'Dealer Name', sheet: { right: 'Dealer Name' }, ribit: 'Dealership Details > Name', type: 'dealer' },
+  { name: 'Campaign Type', sheet: { right: 'Campaign Type' }, ribit: 'Campaign Details > Campaign Type', type: 'text' },
+  { name: 'AI Category', sheet: { right: 'AI Category' }, ribit: 'Campaign Details > Campaign Category', type: 'text' },
+  { name: 'Appointment Type', sheet: { right: 'Appointment Type' }, ribit: 'Campaign Details > Appointment Type', type: 'text' },
+  { name: 'Tracking #', sheet: { below: 'Tracking #' }, ribit: 'Campaign Details > Phone ID#', type: 'phone' },
+  { name: 'Email Notifications', sheet: { list: 'Email Notifications' }, ribit: 'Campaign Details > Campaign Manager Emails', type: 'emails' },
+  { name: 'SMS Notifications', sheet: { list: 'SMS Notifications' }, ribit: 'Campaign Details > Campaign Manager Phone Numbers', type: 'phones' },
+  { name: 'Master User Email', sheet: { right: 'Master User Email' }, ribit: 'Dealership Details > Email Address', type: 'text' },
+  { name: 'Dealer Address', sheet: { below: 'DEALER ADDRESS' }, ribit: 'Dealership Details > Location', type: 'address' },
+  { name: 'Time Zone', sheet: { below: 'TIME ZONE' }, ribit: 'Dealership Details > Timezone', type: 'timezone' },
+  { name: 'Sales User Name', sheet: { right: 'Sales User Name' }, ribit: 'Staff User Details > Name', type: 'text' },
+  { name: 'Sales User Email', sheet: { right: 'Sales User Email' }, ribit: 'Staff User Details > Email Address', type: 'text' },
+  { name: 'Routing Number', sheet: { right: 'Routing Number' }, ribit: 'Staff User Details > Contact Number', type: 'phone' },
+  ...DAYS.map((day) => ({
+    name: `RVM Drops ${day}`,
+    sheet: { section: 'DROP STRATEGY - RVM', row: day.toUpperCase() } as SheetSource,
+    ribit: `Scheduler Details > ${day}*`,
+    type: 'timerange' as FieldType,
+    emptyWhenMissing: true
+  }))
+];
+
+/** The Ribit value for a field, by exact label or by label start ("Monday*"). */
+function ribitField(fields: Map<string, string>, key: string): string | undefined {
+  if (!key.endsWith('*')) return fields.get(key);
+  const prefix = key.slice(0, -1);
+  for (const [label, value] of fields) {
+    if (label === prefix || label.startsWith(`${prefix} `) || label.startsWith(`${prefix}(`)) return value;
+  }
+  return undefined;
+}
+
+export interface RibitCampaign {
+  name: string;
+  master: string;
+  created: string;
+  url: string;
+}
+
+/**
+ * Lists campaigns whose name contains `search`, by typing it into the
+ * campaigns table's own search box. Typing only filters the list; nothing is
+ * clicked and nothing is saved.
+ */
+export async function searchCampaigns(page: Page, search: string): Promise<RibitCampaign[]> {
+  await openPage(page, CAMPAIGNS_URL);
+  const box = page.locator('.dataTables_filter input[type="search"], .dataTables_filter input').first();
+  if (!(await box.count())) throw new Error('The search box on the Ribit campaigns list was not found.');
+  await box.fill(search);
+  // The table reloads its rows after typing.
+  await page.waitForTimeout(800);
+  await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
+
+  // Show as many rows per page as the table allows (a view setting only).
+  const length = page.locator('select[name$="_length"]').first();
+  if (await length.count()) {
+    const options = await length.locator('option').evaluateAll((els) => els.map((el) => (el as HTMLOptionElement).value));
+    const largest = options.map(Number).filter(Number.isFinite).sort((a, b) => b - a)[0];
+    if (largest) {
+      await length.selectOption(String(largest));
+      await page.waitForTimeout(800);
+      await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
+    }
+  }
+
+  return page.evaluate(`(() => {
+    const clean = (t) => (t || '').replace(/\\s+/g, ' ').trim();
+    const table = document.querySelector('table');
+    if (!table) return [];
+    const headers = [...table.querySelectorAll('thead th')].map((th) => clean(th.innerText).toLowerCase());
+    const col = (name) => headers.indexOf(name);
+    return [...table.querySelectorAll('tbody tr')].map((tr) => {
+      const cells = [...tr.children];
+      const link = tr.querySelector('a[href*="view-campaign-details"]');
+      return {
+        name: clean(cells[col('campaign name')]?.innerText),
+        master: clean(cells[col('master')]?.innerText),
+        created: clean(cells[col('campaign created')]?.innerText),
+        url: link ? link.href : ''
+      };
+    }).filter((row) => row.url);
+  })()`) as Promise<RibitCampaign[]>;
+}
+
+/** Every "Label: value" on a campaign details page, keyed "Section > Label". */
+export async function readCampaignDetails(page: Page, url: string): Promise<{ title: string; fields: Map<string, string> }> {
+  await openPage(page, url);
+  const result = (await page.evaluate(`(() => {
+    const clean = (t) => (t || '').replace(/[\\u25bc\\u25b6]/g, ' ').replace(/\\s+/g, ' ').trim();
+    const headings = [...document.querySelectorAll('h2.camp_title')];
+    const sectionOf = (el) => {
+      let name = '';
+      for (const h of headings) {
+        if (h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) name = h.innerText;
+      }
+      // "Staff User Details (1) ▼ Primary" -> "Staff User Details"
+      return clean(name).replace(/\\s*\\(\\d+\\).*$/, '').replace(/\\s+Primary$/, '');
+    };
+    const fields = [];
+    document.querySelectorAll('p.camp_label').forEach((p) => {
+      const label = p.querySelector('.stitle');
+      if (!label) return;
+      const value = clean(p.innerText.replace(label.innerText, ''));
+      fields.push([sectionOf(p) + ' > ' + clean(label.innerText).replace(/\\s*:$/, ''), value]);
+    });
+    const title = clean(document.querySelector('h1')?.innerText || '').replace(/^Campaign Details:\\s*/, '');
+    return { title, fields };
+  })()`)) as { title: string; fields: [string, string][] };
+  // The first occurrence wins (Primary staff user before any others).
+  const fields = new Map<string, string>();
+  for (const [key, value] of result.fields) if (!fields.has(key)) fields.set(key, value);
+  return { title: result.title, fields };
+}
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+/** Month (0-11) and optional year in a tab name such as "JLR Vancouver - December 2026". */
+export function tabPeriod(name: string): { month: number; year?: number } | null {
+  const match = normalizeText(name).match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?(?:\s+(\d{4}))?\b/);
+  if (!match) return null;
+  return { month: MONTHS.indexOf(match[1]), year: match[2] ? Number(match[2]) : undefined };
+}
+
+function createdPeriod(created: string): { month: number; year: number } | null {
+  const match = normalizeText(created).match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+(\d{4})/);
+  return match ? { month: MONTHS.indexOf(match[1]), year: Number(match[2]) } : null;
+}
+
+/** The event name in a Ribit title: "Boxing Week Sales Event, JLR Vancouver, Dec 21, Jessica". */
+export function titleEvent(title: string): string {
+  return title.split(',')[0].trim();
+}
+
+export interface TabMatch {
+  campaign?: RibitCampaign;
+  how?: string;
+  problem?: string;
+}
+
+/**
+ * Picks the tab's Ribit campaign: by campaign name when the tab has one, else
+ * by the month (and year) in the tab name against the date it was created.
+ * Gives up, listing the candidates, rather than guess between several.
+ */
+export function matchTab(tab: BuildSheetTab, campaigns: RibitCampaign[]): TabMatch {
+  const listNames = (list: RibitCampaign[]) => list.slice(0, 5).map((c) => `"${c.name}" (${c.created})`).join(', ');
+  if (!campaigns.length) return { problem: 'no Ribit campaign with this dealer name was found' };
+
+  let candidates = campaigns;
+  const reasons: string[] = [];
+  const campaignName = readValue(tab, { right: 'Campaign Name' });
+  if (campaignName) {
+    // The same name, else a Ribit name containing every word of the sheet's
+    // ("Massive Clearance" ~ "Massive Inventory Clearance (Refreshed)").
+    const words = (text: string) => normalizeText(text).replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
+    const wanted = words(campaignName);
+    const exact = candidates.filter((c) => normalizeText(titleEvent(c.name)) === normalizeText(campaignName));
+    const similar = candidates.filter((c) => {
+      const have = new Set(words(titleEvent(c.name)));
+      return wanted.length > 0 && wanted.every((word) => have.has(word));
+    });
+    if (exact.length) {
+      candidates = exact;
+      reasons.push('campaign name');
+    } else if (similar.length) {
+      candidates = similar;
+      reasons.push('similar campaign name');
+    }
+  }
+  const period = tabPeriod(tab.name);
+  if (period && candidates.length > 1) {
+    const byDate = candidates.filter((c) => {
+      const created = createdPeriod(c.created);
+      return created && created.month === period.month && (period.year === undefined || created.year === period.year);
+    });
+    if (byDate.length) {
+      candidates = byDate;
+      reasons.push(period.year ? 'month and year' : 'month');
+    } else if (!reasons.length) {
+      const when = new Date(Date.UTC(2000, period.month, 1)).toLocaleString('en-US', { month: 'long', timeZone: 'UTC' }) + (period.year ? ` ${period.year}` : '');
+      return { problem: `no Ribit campaign for this dealer was created in ${when}. Dealer's campaigns: ${listNames(campaigns)}` };
+    }
+  }
+  if (candidates.length === 1 && reasons.length) {
+    const noName = campaignName ? '' : ' (the tab has no campaign name)';
+    return { campaign: candidates[0], how: `matched by ${reasons.join(' and ')}${noName}` };
+  }
+  if (candidates.length === 1 && campaigns.length === 1) return { campaign: candidates[0], how: 'only campaign for this dealer' };
+  if (candidates.length > 1) return { problem: `${candidates.length} Ribit campaigns could be this tab: ${listNames(candidates)}. Add its link under "campaignLinks" in field-mapping.json.` };
+  return { problem: `no Ribit campaign matched this tab's ${campaignName ? 'campaign name or ' : ''}month. Dealer's campaigns: ${listNames(campaigns)}` };
+}
+
+export type ReportRow = [campaign: string, field: string, sheetValue: string, ribitValue: string, status: 'OK' | 'WRONG' | 'FIELD NOT FOUND' | 'ERROR', note: string];
+
+/** True when both values are in the same equivalentValues group for this field. */
+export function areEquivalent(config: Pick<Config, 'equivalentValues'>, field: string, sheetValue: string, ribitValue: string): boolean {
+  const groups = Object.entries(config.equivalentValues ?? {})
+    .find(([name]) => normalizeText(name) === normalizeText(field))?.[1] ?? [];
+  const a = normalizeText(sheetValue);
+  const b = normalizeText(ribitValue);
+  return groups.some((group) => {
+    const values = group.map(normalizeText);
+    return values.includes(a) && values.includes(b);
+  });
+}
+
+/** Which Ribit campaign a tab was compared with (report columns, not a field). */
+export interface TabLink {
+  title: string;
+  how: string;
+  url: string;
+}
+
+/** Compares one tab with its Ribit campaign. */
+export async function checkTab(page: Page, config: Config, tab: BuildSheetTab, campaignUrl: string, label: string, how: string): Promise<{ rows: ReportRow[]; link: TabLink }> {
+  const details = await readCampaignDetails(page, campaignUrl);
+  const rows: ReportRow[] = [];
+  for (const field of BUILD_SHEET_FIELDS) {
+    const sheetValue = readValue(tab, field.sheet);
+    // Blank in the sheet (or still a template hint such as "BDC # /
+    // RECEPTION #" in a phone field): nothing to verify.
+    if (!sheetValue || ((field.type === 'phone' || field.type === 'phones') && !/\d/.test(sheetValue))) continue;
+    const ribitValue = ribitField(details.fields, field.ribit);
+    if (ribitValue === undefined && field.emptyWhenMissing) {
+      rows.push([label, field.name, sheetValue, '', 'WRONG', `Ribit "${field.ribit.replace(/\*$/, '')}" is not scheduled (no drops that day in Ribit)`]);
+      continue;
+    }
+    if (ribitValue === undefined) {
+      rows.push([label, field.name, sheetValue, '', 'FIELD NOT FOUND', `"${field.ribit}" is not on the Ribit campaign page`]);
+      continue;
+    }
+    if (areEquivalent(config, field.name, sheetValue, ribitValue)) {
+      rows.push([label, field.name, sheetValue, ribitValue, 'OK', `Ribit "${field.ribit}"; counted as the same (equivalentValues in field-mapping.json)`]);
+      continue;
+    }
+    const result = compareValues(sheetValue, ribitValue, {
+      type: field.type,
+      tolerance: config.numberTolerance,
+      decimalSeparator: config.decimalSeparator,
+      sheetDateOrder: config.dateOrder.sheet,
+      ribitDateOrder: config.dateOrder.ribit
+    });
+    const where = `Ribit "${field.ribit.replace(/\*$/, '')}"`;
+    rows.push([label, field.name, sheetValue, ribitValue, result.match ? 'OK' : 'WRONG', [where, result.problem].filter(Boolean).join('; ')]);
+  }
+  return { rows, link: { title: details.title, how, url: campaignUrl } };
+}

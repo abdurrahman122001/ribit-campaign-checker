@@ -1,0 +1,23 @@
+{
+  "campaignNameColumn": "",
+  "urlColumn": "Campaign URL",
+  "worksheet": null,
+  "ignoredColumns": [],
+  "waitForSelector": null,
+  "dateOrder": {
+    "sheet": "MDY",
+    "ribit": "MDY"
+  },
+  "decimalSeparator": ".",
+  "numberTolerance": 0.005,
+  "fields": [],
+  "googleSheetUrl": "https://docs.google.com/spreadsheets/d/1W-qhRG5tWU3vcAf9IjJlBgAH4Mtsgm1dCgJCVEzRN3I/edit?gid=1816007155#gid=1816007155",
+  "equivalentValues": {
+    "Appointment Type": [
+      [
+        "IN-STORE/PHONE",
+        "In Store"
+      ]
+    ]
+  }
+}
