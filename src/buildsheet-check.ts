@@ -21,7 +21,23 @@ const CAMPAIGNS_URL = 'https://app.ribit.ai/campaigns';
 // are left off Ribit's page, so a missing day counts as empty (not scheduled).
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
-export const BUILD_SHEET_FIELDS: { name: string; sheet: SheetSource; ribit: string; type: FieldType; emptyWhenMissing?: boolean }[] = [
+// "Drops per Interval" is written "30 / 10 mins" in the sheet: drops, then
+// the interval. Ribit shows the drops in brackets after each day and the
+// interval as "Interval: 10 Minutes".
+const firstNumber = (value: string) => value.match(/\d+(?:\.\d+)?/)?.[0] ?? '';
+const dropsPart = (index: 0 | 1) => (value: string) => firstNumber(value.split('/')[index] ?? '');
+
+export const BUILD_SHEET_FIELDS: {
+  name: string;
+  sheet: SheetSource;
+  ribit: string;
+  type: FieldType;
+  emptyWhenMissing?: boolean;
+  /** Takes the part of the sheet value to compare. */
+  sheetPart?: (value: string) => string;
+  /** Takes the part of the Ribit value to compare. */
+  ribitPart?: (value: string) => string;
+}[] = [
   { name: 'Dealer Name', sheet: { right: 'Dealer Name' }, ribit: 'Dealership Details > Name', type: 'dealer' },
   { name: 'Campaign Type', sheet: { right: 'Campaign Type' }, ribit: 'Campaign Details > Campaign Type', type: 'text' },
   { name: 'AI Category', sheet: { right: 'AI Category' }, ribit: 'Campaign Details > Campaign Category', type: 'text' },
@@ -41,11 +57,21 @@ export const BUILD_SHEET_FIELDS: { name: string; sheet: SheetSource; ribit: stri
     ribit: `Scheduler Details > ${day}*`,
     type: 'timerange' as FieldType,
     emptyWhenMissing: true
-  }))
+  })),
+  { name: 'RVM Drops per Interval', sheet: { section: 'DROP STRATEGY - RVM', row: 'Drops per Interval' }, ribit: 'scheduler:drops', type: 'number', sheetPart: dropsPart(0) },
+  { name: 'RVM Interval (minutes)', sheet: { section: 'DROP STRATEGY - RVM', row: 'Drops per Interval' }, ribit: 'Scheduler Details > Interval', type: 'number', sheetPart: dropsPart(1), ribitPart: firstNumber }
 ];
 
 /** The Ribit value for a field, by exact label or by label start ("Monday*"). */
 function ribitField(fields: Map<string, string>, key: string): string | undefined {
+  // Drops per interval: the number in brackets after a scheduled day.
+  if (key === 'scheduler:drops') {
+    for (const label of fields.keys()) {
+      const match = label.match(/^Scheduler Details > \w+day \((\d+)\)/);
+      if (match) return match[1];
+    }
+    return undefined;
+  }
   if (!key.endsWith('*')) return fields.get(key);
   const prefix = key.slice(0, -1);
   for (const [label, value] of fields) {
@@ -240,11 +266,13 @@ export async function checkTab(page: Page, config: Config, tab: BuildSheetTab, c
   const details = await readCampaignDetails(page, campaignUrl);
   const rows: ReportRow[] = [];
   for (const field of BUILD_SHEET_FIELDS) {
-    const sheetValue = readValue(tab, field.sheet);
+    const fullValue = readValue(tab, field.sheet);
+    const sheetValue = field.sheetPart ? field.sheetPart(fullValue) : fullValue;
     // Blank in the sheet (or still a template hint such as "BDC # /
     // RECEPTION #" in a phone field): nothing to verify.
     if (!sheetValue || ((field.type === 'phone' || field.type === 'phones') && !/\d/.test(sheetValue))) continue;
-    const ribitValue = ribitField(details.fields, field.ribit);
+    const rawRibit = ribitField(details.fields, field.ribit);
+    const ribitValue = rawRibit !== undefined && field.ribitPart ? field.ribitPart(rawRibit) : rawRibit;
     if (ribitValue === undefined && field.emptyWhenMissing) {
       rows.push([label, field.name, sheetValue, '', 'WRONG', `Ribit "${field.ribit.replace(/\*$/, '')}" is not scheduled (no drops that day in Ribit)`]);
       continue;
@@ -264,7 +292,7 @@ export async function checkTab(page: Page, config: Config, tab: BuildSheetTab, c
       sheetDateOrder: config.dateOrder.sheet,
       ribitDateOrder: config.dateOrder.ribit
     });
-    const where = `Ribit "${field.ribit.replace(/\*$/, '')}"`;
+    const where = field.ribit === 'scheduler:drops' ? 'Ribit "Scheduler Details" (number after each day)' : `Ribit "${field.ribit.replace(/\*$/, '')}"`;
     rows.push([label, field.name, sheetValue, ribitValue, result.match ? 'OK' : 'WRONG', [where, result.problem].filter(Boolean).join('; ')]);
   }
   return { rows, link: { title: details.title, how, url: campaignUrl } };

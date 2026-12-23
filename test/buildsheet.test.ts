@@ -126,3 +126,24 @@ test('drop schedule days: per section, and a day missing in Ribit is wrong', asy
     await browser.close();
   }
 });
+
+test('drops per interval: "30 / 10 mins" against "Monday (30)" and "Interval: 10 Minutes"', async () => {
+  const { checkTab } = await import('../src/buildsheet-check.js');
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    const label = (k: string, v: string) => `<p class="camp_label"><span class="stitle">${k}:</span> <span><b>${v}</b></span></p>`;
+    const html = '<h1>Campaign Details: X</h1><h2 class="camp_title">Scheduler Details</h2>' +
+      label('Monday (20)', '10:00 AM - 3:30 PM') + label('Interval', '10 Minutes');
+    const url = `data:text/html,${encodeURIComponent(html)}`;
+    const config = { numberTolerance: 0.005, decimalSeparator: '.', dateOrder: { sheet: 'MDY', ribit: 'MDY' } } as any;
+    const t: BuildSheetTab = { ...tab('JLR Vancouver - December'), sections: new Map([['drop strategy - rvm', new Map([['drops per interval', '30 / 10 mins']])]]) };
+    const { rows } = await checkTab(page, config, t, url, t.name, 'matched');
+    const row = (name: string) => rows.find((r) => r[1] === name)!;
+    assert.deepEqual(row('RVM Drops per Interval').slice(2, 5), ['30', '20', 'WRONG']);
+    assert.deepEqual(row('RVM Interval (minutes)').slice(2, 5), ['10', '10', 'OK']);
+  } finally {
+    await browser.close();
+  }
+});
