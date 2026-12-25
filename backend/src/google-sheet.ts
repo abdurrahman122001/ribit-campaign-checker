@@ -3,13 +3,77 @@
 // session the user creates once by signing in to Google in a visible browser.
 // Only the sheet's export link is ever requested; nothing in Google is changed.
 
-import { chmod, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createSign } from 'node:crypto';
+import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { AUTH_DIR } from './paths.js';
 import { chromium, request, type Browser } from 'playwright';
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-export const GOOGLE_SESSION_FILE = resolve(ROOT, '.auth', 'google-session.json');
+export const GOOGLE_SESSION_FILE = resolve(AUTH_DIR, 'google-session.json');
+/**
+ * A Google service account ("robot" account) key. When present, the sheet is
+ * downloaded through the Drive API: the sheet only has to be shared with the
+ * service account's email, and nothing expires.
+ */
+export const SERVICE_ACCOUNT_FILE = process.env.GOOGLE_SERVICE_ACCOUNT_FILE || resolve(AUTH_DIR, 'google-service-account.json');
+
+interface ServiceAccount {
+  client_email: string;
+  private_key: string;
+  token_uri?: string;
+}
+
+async function readServiceAccount(): Promise<ServiceAccount | null> {
+  try {
+    const key = JSON.parse(await readFile(SERVICE_ACCOUNT_FILE, 'utf8')) as ServiceAccount;
+    return key.client_email && key.private_key ? key : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The service account's email, which the sheet must be shared with; null when none is installed. */
+export async function serviceAccountEmail(): Promise<string | null> {
+  return (await readServiceAccount())?.client_email ?? null;
+}
+
+/** An access token for the service account (OAuth 2.0 JWT bearer flow), read-only Drive access. */
+async function serviceAccountToken(key: ServiceAccount): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  const tokenUri = key.token_uri || 'https://oauth2.googleapis.com/token';
+  const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const unsigned = `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({
+    iss: key.client_email,
+    scope: 'https://www.googleapis.com/auth/drive.readonly',
+    aud: tokenUri,
+    iat: now,
+    exp: now + 3600
+  })}`;
+  const signature = createSign('RSA-SHA256').update(unsigned).sign(key.private_key).toString('base64url');
+  const response = await fetch(tokenUri, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: `${unsigned}.${signature}` })
+  });
+  const body = (await response.json().catch(() => ({}))) as { access_token?: string; error_description?: string };
+  if (!response.ok || !body.access_token) throw new Error(`Google refused the service account key: ${body.error_description || response.status}`);
+  return body.access_token;
+}
+
+const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+/** Downloads the sheet as .xlsx with the service account. */
+async function downloadWithServiceAccount(key: ServiceAccount, id: string): Promise<Buffer> {
+  const token = await serviceAccountToken(key);
+  const response = await fetch(`https://www.googleapis.com/drive/v3/files/${id}/export?mimeType=${encodeURIComponent(XLSX_TYPE)}`, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  if (response.status === 404 || response.status === 403) {
+    throw new GoogleSignInError(`The sheet is not shared with the checker. In Google Sheets click Share and add ${key.client_email} as a Viewer.`);
+  }
+  if (!response.ok) throw new Error(`Downloading the sheet failed (Google answered ${response.status}).`);
+  return Buffer.from(await response.arrayBuffer());
+}
 const SIGN_IN_TIMEOUT_MS = 10 * 60 * 1000;
 
 /** Thrown when Google needs the user to sign in (again). */
@@ -94,6 +158,15 @@ export async function connectGoogle(sheetUrl: string): Promise<void> {
 export async function downloadSheet(sheetUrl: string, destination: string): Promise<void> {
   const id = sheetId(sheetUrl);
   if (!id) throw new Error(`The saved sheet link is not a Google Sheets link: ${sheetUrl}`);
+  const key = await readServiceAccount();
+  if (key) {
+    const body = await downloadWithServiceAccount(key, id);
+    if (!(body.length > 4 && body[0] === 0x50 && body[1] === 0x4b)) throw new Error('Google did not return a spreadsheet.');
+    const temporary = `${destination}.download`;
+    await writeFile(temporary, body);
+    await rename(temporary, destination);
+    return;
+  }
   const hasSession = Boolean(await googleSessionTime());
   const context = await request.newContext(hasSession ? { storageState: GOOGLE_SESSION_FILE } : {});
   try {

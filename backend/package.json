@@ -1,18 +1,17 @@
 {
-  "name": "ribit-campaign-checker",
+  "name": "ribit-campaign-checker-backend",
   "version": "0.1.0",
   "private": true,
-  "description": "Read-only check that Ribit campaigns match the campaign sheet",
+  "description": "Backend: read-only check that Ribit campaigns match the campaign sheet",
   "type": "module",
   "scripts": {
+    "start": "tsx --env-file-if-exists=.env src/server.ts",
     "login": "tsx --env-file-if-exists=.env src/cli.ts login",
     "inspect": "tsx --env-file-if-exists=.env src/cli.ts inspect",
     "check": "tsx --env-file-if-exists=.env src/cli.ts check",
+    "push-session": "tsx --env-file-if-exists=.env src/cli.ts push-session",
     "test": "tsx --test test/*.test.ts",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p ui",
-    "ui": "vite build --config ui/vite.config.ts && tsx --env-file-if-exists=.env src/server.ts",
-    "ui:dev": "vite --config ui/vite.config.ts",
-    "server": "tsx --env-file-if-exists=.env src/server.ts"
+    "typecheck": "tsc --noEmit"
   },
   "engines": {
     "node": ">=20"
@@ -21,18 +20,14 @@
     "csv-parse": "^7.0.3",
     "csv-stringify": "^6.9.0",
     "exceljs": "^4.4.0",
+    "nodemailer": "^11.1.0",
     "playwright": "^1.66.1",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "tsx": "^4.23.16"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "@types/react": "^18.3.12",
-    "@types/react-dom": "^18.3.1",
-    "@vitejs/plugin-react": "^4.3.4",
-    "tsx": "^4.23.16",
-    "typescript": "^7.1.2",
-    "vite": "^5.4.11"
+    "@types/nodemailer": "^8.0.2",
+    "typescript": "^7.1.2"
   },
   "overrides": {
     "unzipper": "^0.12.5",

@@ -1,12 +1,3 @@
-node_modules/
-# Saved Ribit login session: never commit it.
-.auth/
-# Sheet downloads and generated reports.
-*.csv
-*.xlsx
-*.xlsx.upload
-reports/
-inspect-output/
-ui/dist/
-# Secrets
-.env
+# The frontend is its own repository (github.com/abdurrahman122001/ribit-frontend).
+ribit-frontend/
+.DS_Store

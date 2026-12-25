@@ -1,22 +1,54 @@
-// Local web server for the React UI. It listens on 127.0.0.1 only and wraps
-// the same read-only commands the CLI uses. Logging in opens a visible
-// browser on this computer; when it finishes, every campaign is checked.
+// API server for the React frontend, wrapping the same read-only commands the
+// CLI uses. Two modes:
+//
+// - On your own computer (no APP_PASSWORD): only localhost may call it, and
+//   "Log in" buttons open a browser window on this computer.
+// - Deployed (DEPLOYED=true): only the frontend's site (CORS_ORIGIN) may call
+//   it from a browser, and logins happen through the app's own forms (Ribit
+//   email/password, Google service account) because a server cannot show a
+//   login window. With APP_PASSWORD set, every request also needs the app
+//   password's sign-in token.
 
-import { createReadStream } from 'node:fs';
-import { rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { basename, extname, resolve, sep } from 'node:path';
+import { basename } from 'node:path';
+import { afterCheck, channels, readAlerts, readState, type Trigger } from './alerts.js';
+import { checkPassword, issueToken, recordFailure, tooManyFailures, verifyToken } from './auth.js';
 import { SESSION_FILE } from './browser.js';
+import { AUTH_DIR, DATA_DIR } from './paths.js';
 import { REPORT_FILE, inspectCampaign, interactiveLogin, runCheck, type CheckProgress } from './commands.js';
-import { connectGoogle, googleSessionTime, sheetId } from './google-sheet.js';
+import { GOOGLE_SESSION_FILE, connectGoogle, googleSessionTime, serviceAccountEmail, sheetId } from './google-sheet.js';
+import { loginWithPassword, submitCode } from './ribit-login.js';
 import { readConfigFile, saveConfig, validateConfig, type Config } from './config.js';
 import { readCsv } from './csv.js';
 import { SHEET_CSV, SHEET_XLSX, findSheetFile, readSheet, readXlsx } from './sheet.js';
 import { readBuildSheet } from './buildsheet.js';
 
 const PORT = Number(process.env.PORT || 4400);
-const UI_DIR = resolve(process.cwd(), 'ui', 'dist');
+const HOST = process.env.HOST || '127.0.0.1';
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
+
+const APP_PASSWORD = process.env.APP_PASSWORD || '';
+const APP_SECRET = process.env.APP_SECRET || '';
+const DEPLOYED = process.env.DEPLOYED === 'true' || Boolean(APP_PASSWORD);
+// The app password is optional; without it anyone who can reach the API can use it.
+const PASSWORD_REQUIRED = Boolean(APP_PASSWORD);
+if (PASSWORD_REQUIRED && APP_SECRET.length < 32) {
+  console.error('APP_SECRET must be set to a random string of at least 32 characters when APP_PASSWORD is set.');
+  process.exit(1);
+}
+// Sites allowed to call the API from a browser, e.g. https://checker.vercel.app
+const CORS_ORIGINS = (process.env.CORS_ORIGIN || '').split(',').map((o) => o.trim().replace(/\/$/, '')).filter(Boolean);
+// A server has no screen for a login window, so sessions are uploaded instead.
+const INTERACTIVE_LOGIN = process.env.INTERACTIVE_LOGIN ? process.env.INTERACTIVE_LOGIN === 'true' : !DEPLOYED;
+// Behind nginx the visitor's address is in X-Real-IP.
+const TRUST_PROXY = process.env.TRUST_PROXY === 'true';
+// Automatic check of every campaign every N hours (0 = off). On by default
+// (every 6 hours) on a deployed server, off on your own computer.
+const CHECK_EVERY_HOURS = Number(process.env.CHECK_EVERY_HOURS ?? (DEPLOYED ? 6 : 0)) || 0;
+// The first automatic check after the server starts, when it has never checked.
+const FIRST_CHECK_DELAY_MS = 5 * 60 * 1000;
+const STARTED_AT = Date.now();
 
 interface Job {
   kind: 'login' | 'google' | 'check' | 'inspect';
@@ -97,8 +129,24 @@ async function status() {
   }
   const sheetFile = await findSheetFile();
   return {
+    interactiveLogin: INTERACTIVE_LOGIN,
+    passwordRequired: PASSWORD_REQUIRED,
     googleSheetUrl: config?.googleSheetUrl ?? null,
     googleConnectedAt: await googleSessionTime(),
+    // Share the sheet with this address and the link alone is enough.
+    googleServiceAccount: await serviceAccountEmail(),
+    schedule: await (async () => {
+      const state = await readState();
+      const next = await nextScheduledCheck();
+      return {
+        everyHours: CHECK_EVERY_HOURS,
+        nextAt: next ? new Date(next).toISOString() : null,
+        lastAt: state.lastRunAt ?? null,
+        lastTrigger: state.lastTrigger ?? null,
+        lastOutcome: state.lastOutcome ?? null
+      };
+    })(),
+    alerts: { channels: channels(), recent: (await readAlerts()).slice(0, 10) },
     sessionSavedAt: await fileTime(SESSION_FILE),
     sheet,
     sheetError,
@@ -126,21 +174,48 @@ function finishJob(current: Job, error?: Error): void {
 }
 
 /** Checks every campaign in the background; the UI polls /api/status. */
-function startCheck(name?: string): Job {
+function startCheck(name?: string, trigger: Trigger = 'manual'): Job {
   const current = startJob('check');
   runCheck(name, (progress) => {
     current.progress = progress;
-  }).then(() => finishJob(current), (error: Error) => finishJob(current, error));
+  }).then(async (result) => {
+    finishJob(current);
+    // Only full checks are compared with the previous one for alerts.
+    if (!name) await afterCheck(trigger, { rows: result.rows }).catch((error) => console.error('Alert failed:', error));
+  }, async (error: Error) => {
+    finishJob(current, error);
+    if (!name) await afterCheck(trigger, { error }).catch((e) => console.error('Alert failed:', e));
+  });
   return current;
 }
 
+/** When the next automatic check is due, or null when they are off. */
+async function nextScheduledCheck(): Promise<number | null> {
+  if (!CHECK_EVERY_HOURS) return null;
+  const { lastRunAt } = await readState();
+  // Any full check counts: a manual one resets the clock.
+  return lastRunAt ? Date.parse(lastRunAt) + CHECK_EVERY_HOURS * 3600 * 1000 : STARTED_AT + FIRST_CHECK_DELAY_MS;
+}
+
+/** Runs the automatic check once it is due (checked every minute). */
+async function scheduleTick(): Promise<void> {
+  const due = await nextScheduledCheck();
+  if (due === null || Date.now() < due || job?.running) return;
+  try {
+    console.log(`Automatic check starting (every ${CHECK_EVERY_HOURS} h)`);
+    startCheck(undefined, 'schedule');
+  } catch (error) {
+    console.error('Automatic check could not start:', (error as Error).message);
+  }
+}
+
 /** Starts a check of every campaign when there is a Ribit login and a sheet. */
-async function checkAllIfReady(): Promise<boolean> {
+async function checkAllIfReady(trigger: Trigger = 'manual'): Promise<boolean> {
   if (job?.running || !(await fileTime(SESSION_FILE))) return false;
   const config = await readConfigFile().catch(() => null);
-  const linked = Boolean(config?.googleSheetUrl && (await googleSessionTime()));
+  const linked = Boolean(config?.googleSheetUrl && ((await googleSessionTime()) || (await serviceAccountEmail())));
   if (!linked && !(await findSheetFile())) return false;
-  startCheck();
+  startCheck(undefined, trigger);
   return true;
 }
 
@@ -148,6 +223,23 @@ async function api(req: IncomingMessage, res: ServerResponse, path: string): Pro
   const method = req.method || 'GET';
 
   if (method === 'GET' && path === '/api/status') return send(res, 200, await status());
+
+  // A session saved on a computer with a screen ("npm run push-session").
+  const sessionUpload = path.match(/^\/api\/session\/(ribit|google)$/);
+  if (method === 'PUT' && sessionUpload) {
+    const kind = sessionUpload[1] as 'ribit' | 'google';
+    const state = JSON.parse(await readBody(req)) as { cookies?: { domain?: string }[]; origins?: unknown[] };
+    const domain = kind === 'ribit' ? /(^|\.)ribit\.ai$/ : /(^|\.)google\.com$/;
+    if (!Array.isArray(state.cookies) || !Array.isArray(state.origins) || !state.cookies.some((c) => domain.test(String(c.domain || '').replace(/^\./, '')))) {
+      return send(res, 400, { error: `That is not a ${kind === 'ribit' ? 'Ribit' : 'Google'} browser session.` });
+    }
+    await mkdir(AUTH_DIR, { recursive: true });
+    const file = kind === 'ribit' ? SESSION_FILE : GOOGLE_SESSION_FILE;
+    await writeFile(file, JSON.stringify(state));
+    await chmod(file, 0o600);
+    const checking = await checkAllIfReady('login');
+    return send(res, 200, { saved: kind, checking });
+  }
 
   if (method === 'GET' && path === '/api/campaigns') {
     const config = await readConfigFile();
@@ -182,7 +274,7 @@ async function api(req: IncomingMessage, res: ServerResponse, path: string): Pro
       await rename(upload, SHEET_XLSX);
       // An older CSV export would otherwise be shadowed silently; remove it.
       await rm(SHEET_CSV, { force: true });
-      const checking = await checkAllIfReady();
+      const checking = await checkAllIfReady('sheet');
       return send(res, 200, { worksheet: sheet.worksheet, columns: sheet.columns, rowCount: sheet.rows.length, checking });
     } catch (error) {
       return send(res, 400, { error: (error as Error).message });
@@ -239,19 +331,40 @@ async function api(req: IncomingMessage, res: ServerResponse, path: string): Pro
     if (link && !sheetId(link)) return send(res, 400, { error: 'That is not a Google Sheets link. It should start with https://docs.google.com/spreadsheets/d/' });
     const config = await readConfigFile();
     await saveConfig({ ...config, googleSheetUrl: link || null });
-    const checking = link && (await googleSessionTime()) ? await checkAllIfReady() : false;
+    const checking = link && ((await googleSessionTime()) || (await serviceAccountEmail())) ? await checkAllIfReady('sheet') : false;
     return send(res, 200, { googleSheetUrl: link || null, checking });
+  }
+
+  // Ribit login from the app's form. The password goes to Ribit's own login
+  // page in an invisible browser and is not stored or logged.
+  if (method === 'POST' && (path === '/api/ribit-login' || path === '/api/ribit-login/code')) {
+    const body = JSON.parse(await readBody(req)) as { email?: string; password?: string; code?: string };
+    const current = startJob('login');
+    try {
+      const result = path === '/api/ribit-login'
+        ? await loginWithPassword(String(body.email || ''), String(body.password || ''))
+        : await submitCode(String(body.code || ''));
+      finishJob(current);
+      const checking = result.status === 'logged-in' ? await checkAllIfReady('login') : false;
+      return send(res, 200, { ...result, checking });
+    } catch (error) {
+      finishJob(current, error as Error);
+      return send(res, 400, { error: (error as Error).message });
+    }
   }
 
   // Opens the sheet in a browser window for the user to sign in to Google;
   // then every campaign is checked with a fresh copy of the sheet.
+  if (method === 'POST' && (path === '/api/google-connect' || path === '/api/login') && !INTERACTIVE_LOGIN) {
+    return send(res, 400, { error: 'This server cannot open a login window. On your computer run: npm run push-session -- ' + (path === '/api/login' ? 'ribit' : 'google') });
+  }
   if (method === 'POST' && path === '/api/google-connect') {
     const config = await readConfigFile();
     if (!config.googleSheetUrl) return send(res, 400, { error: 'Save the Google Sheets link first.' });
     const current = startJob('google');
     connectGoogle(config.googleSheetUrl).then(async () => {
       finishJob(current);
-      await checkAllIfReady();
+      await checkAllIfReady('login');
     }, (error: Error) => finishJob(current, error));
     return send(res, 202, current);
   }
@@ -262,7 +375,7 @@ async function api(req: IncomingMessage, res: ServerResponse, path: string): Pro
     const current = startJob('login');
     interactiveLogin().then(async () => {
       finishJob(current);
-      await checkAllIfReady();
+      await checkAllIfReady('login');
     }, (error: Error) => finishJob(current, error));
     return send(res, 202, current);
   }
@@ -270,58 +383,72 @@ async function api(req: IncomingMessage, res: ServerResponse, path: string): Pro
   return send(res, 404, { error: 'Not found' });
 }
 
-const CONTENT_TYPES: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript',
-  '.css': 'text/css',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.ico': 'image/x-icon'
-};
-
-async function serveUi(res: ServerResponse, path: string): Promise<void> {
-  const target = resolve(UI_DIR, `.${decodeURIComponent(path)}`);
-  const file = target.startsWith(UI_DIR + sep) && (await stat(target).then((s) => s.isFile(), () => false))
-    ? target
-    : resolve(UI_DIR, 'index.html');
-  try {
-    await stat(file);
-  } catch {
-    res.writeHead(503, { 'Content-Type': 'text/plain' });
-    res.end('The UI is not built yet. Run "npm run ui".');
-    return;
-  }
-  // The page is never cached, so a refresh always loads the latest version;
-  // its scripts and styles have content hashes in their names.
-  const cache = extname(file) === '.html' ? 'no-store' : 'public, max-age=31536000, immutable';
-  res.writeHead(200, { 'Content-Type': CONTENT_TYPES[extname(file)] || 'application/octet-stream', 'Cache-Control': cache });
-  createReadStream(file).pipe(res);
-}
-
-// Other websites open in the same browser can send requests to localhost.
-// Only localhost Host headers are served (against DNS rebinding), and every
-// request that changes something must carry a custom header, which a page on
-// another site cannot add without a CORS preflight this server never allows.
+// On your own computer: other websites open in the same browser can send
+// requests to localhost. Only localhost Host headers are served (against DNS
+// rebinding), and every request that changes something must carry a custom
+// header, which a page on another site cannot add without a CORS preflight.
 const LOCAL_HOST = /^(localhost|127\.0\.0\.1)(:\d+)?$/;
 const UI_HEADER = 'x-ribit-checker';
 
+function clientAddress(req: IncomingMessage): string {
+  const forwarded = TRUST_PROXY ? String(req.headers['x-real-ip'] || '') : '';
+  return forwarded || req.socket.remoteAddress || 'unknown';
+}
+
+/** CORS for the deployed frontend; answers preflight requests. Returns true when handled. */
+function cors(req: IncomingMessage, res: ServerResponse): boolean {
+  const origin = String(req.headers.origin || '').replace(/\/$/, '');
+  if (origin && CORS_ORIGINS.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Ribit-Checker');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
+    res.setHeader('Access-Control-Max-Age', '600');
+  }
+  if (req.method === 'OPTIONS') {
+    res.writeHead(origin && CORS_ORIGINS.includes(origin) ? 204 : 403);
+    res.end();
+    return true;
+  }
+  return false;
+}
+
 const server = createServer(async (req, res) => {
   const path = new URL(req.url || '/', 'http://localhost').pathname;
-  if (!LOCAL_HOST.test(req.headers.host || '')) {
-    return send(res, 403, { error: 'Forbidden' });
-  }
-  if (req.method !== 'GET' && req.headers[UI_HEADER] !== '1') {
-    return send(res, 403, { error: 'Forbidden' });
-  }
   try {
+    if (path === '/api/health') return send(res, 200, { ok: true });
+
+    if (DEPLOYED) {
+      if (cors(req, res)) return;
+      if (PASSWORD_REQUIRED && req.method === 'POST' && path === '/api/auth/login') {
+        const address = clientAddress(req);
+        if (tooManyFailures(address)) return send(res, 429, { error: 'Too many wrong passwords. Try again in 15 minutes.' });
+        const { password } = JSON.parse(await readBody(req)) as { password?: string };
+        if (!checkPassword(password, APP_PASSWORD)) {
+          recordFailure(address);
+          return send(res, 401, { error: 'Wrong password.' });
+        }
+        return send(res, 200, issueToken(APP_SECRET));
+      }
+      const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+      if (PASSWORD_REQUIRED && !verifyToken(token, APP_SECRET)) return send(res, 401, { error: 'Sign in first.', signIn: true });
+    } else {
+      if (!LOCAL_HOST.test(req.headers.host || '')) return send(res, 403, { error: 'Forbidden' });
+      if (req.method !== 'GET' && req.headers[UI_HEADER] !== '1') return send(res, 403, { error: 'Forbidden' });
+    }
+
     if (path.startsWith('/api/')) return await api(req, res, path);
-    return await serveUi(res, path);
+    return send(res, 404, { error: 'Not found' });
   } catch (error) {
     const status = (error as { status?: number }).status || (error instanceof SyntaxError ? 400 : 500);
     send(res, status, { error: (error as Error).message });
   }
 });
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`Ribit campaign checker UI: http://localhost:${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`Ribit campaign checker API on http://${HOST}:${PORT} (${DEPLOYED ? `deployed, ${PASSWORD_REQUIRED ? 'app password required' : 'no app password'}` : 'local only'}; data in ${DATA_DIR})`);
+  if (CHECK_EVERY_HOURS) {
+    console.log(`Automatic checks every ${CHECK_EVERY_HOURS} h; alerts via: ${channels().join(', ') || 'the app only'}`);
+    setInterval(() => void scheduleTick(), 60 * 1000).unref();
+  }
 });

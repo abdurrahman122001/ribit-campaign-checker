@@ -1,25 +1,71 @@
 # Ribit Campaign Checker
 
 Checks that campaigns in Ribit (https://app.ribit.ai) match the campaign
-Google Sheet. It reads the Ribit pages with Playwright and compares values
-with plain code (no AI). It is **read-only**:
+Google Sheet. Read-only: it never changes anything in Ribit or Google.
 
-- It only clicks tabs (`role="tab"`), and refuses anything labelled Save,
-  Submit, Launch, Send, Delete or similar.
-- Write requests from the page (PUT, PATCH, DELETE and GraphQL mutations)
-  are blocked at the network level.
-- Your password is never asked for or stored. Only the browser session is
-  saved, in `.auth/` (git-ignored).
+```
+ribit-campaign-checker/
+├── backend/    API + checks (Node, Playwright). Runs on the server.
+└── frontend/   React app. Deploys to Vercel.
+```
 
-## Start guide
+## Deployment
+
+**Backend:** https://159-223-190-191.sslip.io (server 159.223.190.191,
+shared with spact.io). Installed as the `ribit-checker` systemd service:
+
+| What | Where |
+| --- | --- |
+| Code | `/opt/ribit-checker/app` |
+| Data (sessions, sheet, report, field mapping) | `/var/lib/ribit-checker` |
+| Settings (password, allowed site) | `/etc/ribit-checker.env` (root only) |
+| nginx site | `/etc/nginx/sites-available/ribit-checker` |
+| Logs | `journalctl -u ribit-checker -f` |
+
+It is capped at 800 MB of memory and runs at lower priority, so a check
+never slows spact.io down.
+
+Update the backend after changing code (from `backend/` on your computer):
+```bash
+rsync -az --delete -e "ssh -i ~/.ssh/id_ed25519" --exclude node_modules --exclude .auth \
+  --exclude .env --exclude '*.xlsx' --exclude '*.csv' --exclude inspect-output \
+  ./ root@159.223.190.191:/opt/ribit-checker/app/
+ssh -i ~/.ssh/id_ed25519 root@159.223.190.191 'chown -R ribit:ribit /opt/ribit-checker/app && \
+  cd /opt/ribit-checker/app && sudo -u ribit -H npm ci --omit=dev && systemctl restart ribit-checker'
+```
+
+**Frontend (Vercel):** import the repository, set **Root Directory** to
+`frontend`, and add the environment variable
+`VITE_API_URL=https://159-223-190-191.sslip.io`. Then add the Vercel address
+to `CORS_ORIGIN` in `/etc/ribit-checker.env` on the server and run
+`systemctl restart ribit-checker`.
+
+**Logging in from the deployed app:** a server cannot show a login window,
+so logins happen on your computer and are sent to the server. In `backend/`:
+```bash
+npm run push-session -- ribit     # log in to Ribit; sent to the server
+npm run push-session -- google    # sign in to Google for the sheet
+```
+It asks for the server address and the app password (or set `REMOTE_URL`
+and `REMOTE_PASSWORD`). Run it again whenever the app says a login expired.
+
+## Running it on your own computer
+
+```bash
+cd backend && npm install && npx playwright install chromium && npm start
+cd frontend && npm install && npm run dev      # http://localhost:4401
+```
+On your own computer the "Log in" buttons open a browser window directly.
+
+## Using the app (on your own computer)
 
 1. **Install** (once):
    ```bash
-   cd ribit-campaign-checker
+   cd ribit-campaign-checker/backend
    npm install
    npx playwright install chromium
    ```
-2. **Start:** `npm run ui`, then open **http://localhost:4400**. Keep the
+2. **Start:** `npm start` in `backend/` and `npm run dev` in `frontend/`, then open **http://localhost:4401**. Keep the
    terminal open while you use it (Ctrl+C stops it).
 3. **Link your Google Sheet** (once): paste the sheet's link and click **Save
    link**, then **Connect Google account**. A browser opens; sign in to Google
@@ -60,7 +106,8 @@ use AI.
 | `npm run inspect -- "<campaign url>"` | Lists every label, field and current value on a campaign page, tab by tab. Add `--headed` to watch. Full output goes to `inspect-output/`. |
 | `npm run check -- "<campaign name>"` | Checks one campaign. |
 | `npm run check` | Checks every campaign in `campaigns.xlsx`. |
-| `npm run ui` | Builds and opens the web UI at http://localhost:4400 |
+| `npm start` | Starts the backend API (run `npm run dev` in `frontend/` for the UI) |
+| `npm run push-session -- ribit` | Logs in here and sends the session to the deployed server (also `google`) |
 | `npm test` | Runs the tests. |
 
 If the login has expired, every command stops with:

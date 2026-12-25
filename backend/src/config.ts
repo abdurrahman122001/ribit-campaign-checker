@@ -1,5 +1,5 @@
 import { readFile, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { dataFile } from './paths.js';
 import type { DateOrder, FieldType } from './compare.js';
 
 /**
@@ -50,7 +50,7 @@ export interface Config {
   fields: FieldMapping[];
 }
 
-export const CONFIG_FILE = resolve(process.cwd(), 'field-mapping.json');
+export const CONFIG_FILE = dataFile('field-mapping.json');
 
 const TYPES = new Set(['text', 'number', 'date', 'boolean', 'phone', 'emails', 'phones', 'address', 'timezone', 'timerange', 'dealer']);
 const ORDERS = new Set(['DMY', 'MDY', 'YMD']);

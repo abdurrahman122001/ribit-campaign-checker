@@ -7,12 +7,12 @@
 // formulas give their result, and rich text is joined.
 
 import { stat } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { dataFile } from './paths.js';
 import ExcelJS from 'exceljs';
 import { readCsv, type Row } from './csv.js';
 
-export const SHEET_XLSX = resolve(process.cwd(), 'campaigns.xlsx');
-export const SHEET_CSV = resolve(process.cwd(), 'campaigns.csv');
+export const SHEET_XLSX = dataFile('campaigns.xlsx');
+export const SHEET_CSV = dataFile('campaigns.csv');
 
 export interface Sheet {
   file: string;

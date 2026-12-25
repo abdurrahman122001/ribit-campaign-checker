@@ -1,10 +1,11 @@
 import { chmod, mkdir, readFile, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AUTH_DIR } from './paths.js';
 import { chromium, type Browser, type BrowserContext, type Locator, type Page } from 'playwright';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-export const SESSION_FILE = resolve(ROOT, '.auth', 'ribit-session.json');
+export const SESSION_FILE = resolve(AUTH_DIR, 'ribit-session.json');
 export const RIBIT_URL = 'https://app.ribit.ai';
 
 /** Thrown when the saved session no longer logs in. */

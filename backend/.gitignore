@@ -1,0 +1,12 @@
+node_modules/
+# Saved Ribit login session: never commit it.
+.auth/
+# Sheet downloads and generated reports.
+*.csv
+*.xlsx
+*.xlsx.upload
+reports/
+inspect-output/
+ui/dist/
+# Secrets
+.env

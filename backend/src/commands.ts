@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { dataFile } from './paths.js';
 import { chromium, type BrowserContext, type Page } from 'playwright';
 import {
   RIBIT_URL,
@@ -23,8 +24,8 @@ import { rm } from 'node:fs/promises';
 import { readBuildSheet, readValue, type BuildSheetTab } from './buildsheet.js';
 import { checkTab, matchTab, searchCampaigns, type RibitCampaign, type TabLink } from './buildsheet-check.js';
 
-export const REPORT_FILE = resolve(process.cwd(), 'report.csv');
-const INSPECT_DIR = resolve(process.cwd(), 'inspect-output');
+export const REPORT_FILE = dataFile('report.csv');
+const INSPECT_DIR = dataFile('inspect-output');
 
 const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
 
