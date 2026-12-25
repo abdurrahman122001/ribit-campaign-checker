@@ -19,7 +19,7 @@ import { compareValues, normalizeText } from './compare.js';
 import { loadConfig, type Config, type FieldMapping } from './config.js';
 import { writeCsv, type Row } from './csv.js';
 import { readSheet, findSheetFile, SHEET_CSV, SHEET_XLSX } from './sheet.js';
-import { downloadSheet } from './google-sheet.js';
+import { downloadSheet, googleSessionTime, serviceAccountEmail } from './google-sheet.js';
 import { rm } from 'node:fs/promises';
 import { readBuildSheet, readValue, type BuildSheetTab } from './buildsheet.js';
 import { checkTab, matchTab, searchCampaigns, type RibitCampaign, type TabLink } from './buildsheet-check.js';
@@ -376,8 +376,10 @@ async function runBuildSheetCheck(tabs: BuildSheetTab[], config: Config, campaig
 /** Checks one campaign by name, or every campaign in the sheet, and writes report.csv. */
 export async function runCheck(campaignName?: string, onProgress?: (progress: CheckProgress) => void): Promise<CheckResult> {
   const config = await loadConfig();
-  // A linked Google Sheet is downloaded fresh, so the check uses the latest copy.
-  if (config.googleSheetUrl) {
+  // A linked Google Sheet is downloaded fresh, so the check uses the latest
+  // copy. Until Google access is set up, an uploaded copy is used instead.
+  const googleAccess = Boolean((await serviceAccountEmail()) || (await googleSessionTime()));
+  if (config.googleSheetUrl && (googleAccess || !(await findSheetFile()))) {
     onProgress?.({ done: 0, total: 0, current: 'Downloading the latest sheet from Google' });
     await downloadSheet(config.googleSheetUrl, SHEET_XLSX);
     await rm(SHEET_CSV, { force: true });
