@@ -4,7 +4,8 @@
 // sections are lists (Email Notifications, SMS Notifications).
 //
 // Columns H and I hold login details, including passwords. They are never
-// read, so no password can reach the report.
+// read, except column I in rows whose column H label marks a message script
+// ("RVM >>", "SMS >>", "EMAIL >>"), so no password can reach the report.
 
 import ExcelJS from 'exceljs';
 import { normalizeText } from './compare.js';
@@ -26,7 +27,21 @@ export interface BuildSheetTab {
   lists: Map<string, string[]>;
   /** Section header -> label in A -> value in B, for rows under that header. */
   sections: Map<string, Map<string, string>>;
+  /** Every non-empty cell in columns D-G (offers, taglines, fine print). */
+  cells: SheetCell[];
+  /** Message scripts: column I next to an "RVM >>", "SMS >>" or "EMAIL >>" label in H. */
+  scripts: { kind: 'rvm' | 'sms' | 'email'; text: string }[];
 }
+
+export interface SheetCell {
+  column: number;
+  row: number;
+  text: string;
+}
+
+const SCRIPT_LABEL = /^(rvm|sms|email)\s*>>/i;
+const SCRIPT_LABEL_COLUMN = 8;
+const SCRIPT_TEXT_COLUMN = 9;
 
 /** Normalised label: lower case, no trailing "*" or ":", single spaces. */
 export function labelKey(label: string): string {
@@ -92,7 +107,26 @@ function readTab(worksheet: ExcelJS.Worksheet): BuildSheetTab {
       if (label && next && !below.has(labelKey(label))) below.set(labelKey(label), next);
     }
   }
-  return { name: worksheet.name, hidden: worksheet.state !== 'visible', right, below, lists, sections };
+  const cells: SheetCell[] = [];
+  for (let r = 1; r < grid.length; r += 1) {
+    for (const c of [4, 5, 6, 7]) {
+      const text = grid[r]?.[c] ?? '';
+      if (text) cells.push({ column: c, row: r, text });
+    }
+  }
+
+  // Scripts: column I only where column H names a script. Duplicate script
+  // cells (the same text in two rows) are kept once.
+  const scripts: BuildSheetTab['scripts'] = [];
+  for (let r = 1; r <= worksheet.rowCount; r += 1) {
+    const row = worksheet.getRow(r);
+    const label = cellText(row.getCell(SCRIPT_LABEL_COLUMN)).trim().match(SCRIPT_LABEL);
+    if (!label) continue;
+    const text = cellText(row.getCell(SCRIPT_TEXT_COLUMN)).replace(/\s+/g, ' ').trim();
+    const kind = label[1].toLowerCase() as 'rvm' | 'sms' | 'email';
+    if (text && !scripts.some((s) => s.kind === kind && s.text === text)) scripts.push({ kind, text });
+  }
+  return { name: worksheet.name, hidden: worksheet.state !== 'visible', right, below, lists, sections, cells, scripts };
 }
 
 /** True when the workbook is a build sheet: "DEALER NAME" in column A near the top. */

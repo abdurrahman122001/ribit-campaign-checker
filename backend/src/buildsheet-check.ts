@@ -7,6 +7,7 @@ import { openPage } from './browser.js';
 import { readValue, type BuildSheetTab, type SheetSource } from './buildsheet.js';
 import { compareValues, normalizeText, type FieldType } from './compare.js';
 import type { Config } from './config.js';
+import { checkMessages } from './content-check.js';
 
 const CAMPAIGNS_URL = 'https://app.ribit.ai/campaigns';
 
@@ -132,8 +133,52 @@ export async function searchCampaigns(page: Page, search: string): Promise<Ribit
   })()`) as Promise<RibitCampaign[]>;
 }
 
-/** Every "Label: value" on a campaign details page, keyed "Section > Label". */
-export async function readCampaignDetails(page: Page, url: string): Promise<{ title: string; fields: Map<string, string> }> {
+/** The messages a Ribit campaign sends, for the message checks. */
+export interface RibitMessages {
+  voice: string;
+  /** First SMS ("1 message- ..." on the page, prefix removed). */
+  sms: string;
+  email: string;
+  subject: string;
+  /** Follow-up messages ("Day: 3 Type: SMS Content: ..."). */
+  followUps: { day: number; type: string; content: string }[];
+}
+
+export interface CampaignDetails {
+  title: string;
+  fields: Map<string, string>;
+  messages: RibitMessages;
+}
+
+/** Reads the message texts from the page's text, between their labels. */
+export function readMessages(text: string, voice: string, subject: string, followText = ''): RibitMessages {
+  const between = (start: string, ends: string[]) => {
+    const i = text.indexOf(start);
+    if (i < 0) return '';
+    const rest = text.slice(i + start.length);
+    const cut = Math.min(...ends.map((end) => {
+      const j = rest.indexOf(end);
+      return j < 0 ? rest.length : j;
+    }));
+    return rest.slice(0, cut).replace(/\s+/g, ' ').trim();
+  };
+  // Ribit numbers its texts: "1 message- ...", "1 content- ...", "1 subject- ...".
+  const unnumber = (value: string) => value.replace(/^\d+\s*(message|content|subject)-\s*/i, '');
+  // The Follow Ups section is collapsed on the page, so its text is read
+  // separately (all of it, not just what is visible); see readCampaignDetails.
+  const followUps = [...followText.matchAll(/Day:\s*(\d+)\s*Type:\s*(\w+)\s*Content:\s*([\s\S]*?)(?=\s*Day:\s*\d+\s*Type:|$)/g)]
+    .map((m) => ({ day: Number(m[1]), type: m[2].toUpperCase(), content: m[3].trim() }));
+  return {
+    voice,
+    sms: unnumber(between('SMS Content:', ['Email Content:', 'Email Subject:', 'Follow Ups'])),
+    email: unnumber(between('Email Content:', ['Email Subject:', 'Follow Ups'])),
+    subject: unnumber(subject),
+    followUps
+  };
+}
+
+/** Every "Label: value" on a campaign details page, keyed "Section > Label", and its messages. */
+export async function readCampaignDetails(page: Page, url: string): Promise<CampaignDetails> {
   await openPage(page, url);
   const result = (await page.evaluate(`(() => {
     const clean = (t) => (t || '').replace(/[\\u25bc\\u25b6]/g, ' ').replace(/\\s+/g, ' ').trim();
@@ -154,12 +199,19 @@ export async function readCampaignDetails(page: Page, url: string): Promise<{ ti
       fields.push([sectionOf(p) + ' > ' + clean(label.innerText).replace(/\\s*:$/, ''), value]);
     });
     const title = clean(document.querySelector('h1')?.innerText || '').replace(/^Campaign Details:\\s*/, '');
-    return { title, fields };
-  })()`)) as { title: string; fields: [string, string][] };
+    // Follow Ups is collapsed: read its full text, not only what is shown.
+    const followHeading = headings.find((h) => /Follow Ups/.test(h.textContent || ''));
+    let followText = '';
+    for (let el = followHeading ? followHeading.nextElementSibling : null; el && !el.matches('h2.camp_title'); el = el.nextElementSibling) {
+      followText += ' ' + el.textContent;
+    }
+    return { title, fields, text: document.body.innerText, followText: followText.replace(/\\s+/g, ' ').trim() };
+  })()`)) as { title: string; fields: [string, string][]; text: string; followText: string };
   // The first occurrence wins (Primary staff user before any others).
   const fields = new Map<string, string>();
   for (const [key, value] of result.fields) if (!fields.has(key)) fields.set(key, value);
-  return { title: result.title, fields };
+  const messages = readMessages(result.text, fields.get('Campaign Details > Voice Message') ?? '', fields.get('Campaign Details > Email Subject') ?? '', result.followText);
+  return { title: result.title, fields, messages };
 }
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
@@ -296,6 +348,10 @@ export async function checkTab(page: Page, config: Config, tab: BuildSheetTab, c
     });
     const where = field.ribit === 'scheduler:drops' ? 'Ribit "Scheduler Details" (number after each day)' : `Ribit "${field.ribit.replace(/\*$/, '')}"`;
     rows.push([label, field.name, sheetValue, ribitValue, result.match ? 'OK' : 'WRONG', [where, result.problem].filter(Boolean).join('; ')]);
+  }
+  // Messages: offers, figures, SMS days and event dates against Ribit's texts.
+  for (const result of checkMessages(tab, details.messages)) {
+    rows.push([label, result.field, result.sheet, result.ribit, result.ok ? 'OK' : 'WRONG', result.note]);
   }
   return { rows, link: { title: details.title, how, url: campaignUrl } };
 }

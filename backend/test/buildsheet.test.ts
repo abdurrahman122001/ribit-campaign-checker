@@ -10,7 +10,9 @@ const tab = (name: string, campaignName = ''): BuildSheetTab => ({
   right: new Map([['dealer name', 'JLR Vancouver'], ['campaign name', campaignName]]),
   below: new Map(),
   lists: new Map(),
-  sections: new Map()
+  sections: new Map(),
+  cells: [],
+  scripts: []
 });
 const campaigns: RibitCampaign[] = [
   { name: 'Boxing Week Sales Event, JLR Vancouver, Dec 21, Jessica', master: '', created: 'Dec 21, 2026 12:10 pm', url: 'u1' },
