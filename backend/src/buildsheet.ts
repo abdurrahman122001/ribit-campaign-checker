@@ -81,9 +81,18 @@ function readTab(worksheet: ExcelJS.Worksheet): BuildSheetTab {
     const a = grid[r]?.[LABEL_COLUMN] ?? '';
     const b = grid[r]?.[VALUE_COLUMN] ?? '';
 
+    // Labels with the value in the cell below, from every column (also on
+    // header rows: "BOOK APPTS BETWEEN" in D sits on a header row in A/B).
+    for (const c of READ_COLUMNS) {
+      const label = grid[r]?.[c] ?? '';
+      const next = grid[r + 1]?.[c] ?? '';
+      if (label && next && !below.has(labelKey(label))) below.set(labelKey(label), next);
+    }
+
     // A row where A and B say the same thing is a section header; the rows
-    // under it (until the next header) are a list of name | value.
-    if (a && a === b) {
+    // under it (until the next header) are a list of name | value. Template
+    // hints repeated in A and B ("> (email / name)") are not headers.
+    if (a && a === b && !isPlaceholder(a)) {
       list = [];
       lists.set(labelKey(a), list);
       sectionRows = new Map();
@@ -100,12 +109,6 @@ function readTab(worksheet: ExcelJS.Worksheet): BuildSheetTab {
       if (entry) list.push(entry);
     }
     if (a && b && !right.has(labelKey(a))) right.set(labelKey(a), b);
-
-    for (const c of READ_COLUMNS) {
-      const label = grid[r]?.[c] ?? '';
-      const next = grid[r + 1]?.[c] ?? '';
-      if (label && next && !below.has(labelKey(label))) below.set(labelKey(label), next);
-    }
   }
   const cells: SheetCell[] = [];
   for (let r = 1; r < grid.length; r += 1) {
