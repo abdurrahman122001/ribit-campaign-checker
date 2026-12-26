@@ -196,7 +196,8 @@ export async function inspect(url: string, options: { headed?: boolean } = {}): 
   }
 }
 
-export type Status = 'OK' | 'WRONG' | 'FIELD NOT FOUND' | 'ERROR';
+// INFO: a sheet item with no matching Ribit field, listed but not compared.
+export type Status = 'OK' | 'WRONG' | 'FIELD NOT FOUND' | 'ERROR' | 'INFO';
 export type ReportRow = [campaign: string, field: string, sheetValue: string, ribitValue: string, status: Status, note: string];
 
 /** Finds a mapped field's value on the page, or undefined when it is not there. */

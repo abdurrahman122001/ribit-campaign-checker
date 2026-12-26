@@ -37,8 +37,8 @@ test('alerts report changes only, and Slack only for scheduled checks', async ()
     assert.match(slack[0], /1 new problem found/);
     assert.match(slack[0], /Tab A - Daily Budget: wrong \(sheet "1000" vs Ribit "1200"\)/);
 
-    await afterCheck('schedule', { rows: [ok, wrongBudget] });
-    assert.equal(slack.length, 1, 'the same problems again: no alert');
+    await afterCheck('schedule', { rows: [ok, wrongBudget, ['Tab A', 'Country', 'CANADA', '', 'INFO', 'Ribit has no matching field']] });
+    assert.equal(slack.length, 1, 'the same problems again (sheet-only items are not problems): no alert');
 
     await afterCheck('manual', { rows: [ok, wrongBudget, wrongEmail] });
     assert.equal(slack.length, 1, 'manual checks are not sent to Slack');

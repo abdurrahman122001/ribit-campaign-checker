@@ -44,8 +44,8 @@ export const BUILD_SHEET_FIELDS: {
   { name: 'AI Category', sheet: { right: 'AI Category' }, ribit: 'Campaign Details > Campaign Category', type: 'text' },
   { name: 'Appointment Type', sheet: { right: 'Appointment Type' }, ribit: 'Campaign Details > Appointment Type', type: 'text' },
   { name: 'Tracking #', sheet: { below: 'Tracking #' }, ribit: 'Campaign Details > Phone ID#', type: 'phone' },
-  { name: 'Email Notifications', sheet: { list: 'Email Notifications' }, ribit: 'Campaign Details > Campaign Manager Emails', type: 'emails' },
-  { name: 'SMS Notifications', sheet: { list: 'SMS Notifications' }, ribit: 'Campaign Details > Campaign Manager Phone Numbers', type: 'phones' },
+  { name: 'Appointment Alerts – Email', sheet: { list: 'Email Notifications' }, ribit: 'Campaign Details > Campaign Manager Emails', type: 'emails' },
+  { name: 'Appointment Alerts – SMS', sheet: { list: 'SMS Notifications' }, ribit: 'Campaign Details > Campaign Manager Phone Numbers', type: 'phones' },
   { name: 'Master User Email', sheet: { right: 'Master User Email' }, ribit: 'Dealership Details > Email Address', type: 'text' },
   // Ribit's Dealership Details are the master admin user's: its email is the
   // Master User Email, and its contact number is the Master User Cell.
@@ -64,6 +64,27 @@ export const BUILD_SHEET_FIELDS: {
   })),
   { name: 'RVM Drops per Interval', sheet: { section: 'DROP STRATEGY - RVM', row: 'Drops per Interval' }, ribit: 'scheduler:drops', type: 'number', sheetPart: dropsPart(0) },
   { name: 'RVM Interval (minutes)', sheet: { section: 'DROP STRATEGY - RVM', row: 'Drops per Interval' }, ribit: 'Scheduler Details > Interval', type: 'number', sheetPart: dropsPart(1), ribitPart: firstNumber }
+];
+
+/**
+ * Sheet items with no matching field in Ribit. They are listed in the report
+ * as INFO ("sheet only") so every filled-in item is visible, but they are not
+ * compared and never count as correct or wrong.
+ */
+export const SHEET_ONLY_FIELDS: { name: string; sheet: SheetSource }[] = [
+  { name: 'Dealer Code', sheet: { right: 'Dealer Code' } },
+  { name: 'Routing To', sheet: { right: 'Routing To' } },
+  { name: 'Live Transfer #', sheet: { right: 'Live Transfer #' } },
+  { name: 'Master User Name', sheet: { right: 'Master User Name' } },
+  { name: 'Country', sheet: { below: 'COUNTRY' } },
+  { name: 'Dealer Website', sheet: { below: 'DEALER WEBSITE' } },
+  { name: 'Store Hours', sheet: { below: 'STORE HOURS' } },
+  { name: 'Book Appts Between (special requests)', sheet: { below: 'BOOK APPTS BETWEEN - Special Requests' } },
+  { name: 'ADF XML (CRM lead routing email)', sheet: { below: 'ADFXML - CRM Lead Routing Email' } },
+  { name: 'RVM Details', sheet: { below: 'RVM Details' } },
+  { name: 'Data Source', sheet: { right: 'Data Source' } },
+  { name: '3rd Party Automation (direct feed)', sheet: { right: 'If 3rd Party Automation - Direct Feed' } },
+  { name: 'Total Contacts (Final Tally)', sheet: { right: 'Total Contacts' } }
 ];
 
 /** The Ribit value for a field, by exact label or by label start ("Monday*"). */
@@ -306,7 +327,7 @@ export function matchTab(tab: BuildSheetTab, campaigns: RibitCampaign[]): TabMat
   return { notInRibit: true, problem: `no Ribit campaign matched this tab's ${campaignName ? 'campaign name or ' : ''}month` };
 }
 
-export type ReportRow = [campaign: string, field: string, sheetValue: string, ribitValue: string, status: 'OK' | 'WRONG' | 'FIELD NOT FOUND' | 'ERROR', note: string];
+export type ReportRow = [campaign: string, field: string, sheetValue: string, ribitValue: string, status: 'OK' | 'WRONG' | 'FIELD NOT FOUND' | 'ERROR' | 'INFO', note: string];
 
 /** True when both values are in the same equivalentValues group for this field. */
 export function areEquivalent(config: Pick<Config, 'equivalentValues'>, field: string, sheetValue: string, ribitValue: string): boolean {
@@ -361,6 +382,12 @@ export async function checkTab(page: Page, config: Config, tab: BuildSheetTab, c
     const where = field.ribit === 'scheduler:drops' ? 'Ribit "Scheduler Details" (number after each day)' : `Ribit "${field.ribit.replace(/\*$/, '')}"`;
     rows.push([label, field.name, sheetValue, ribitValue, result.match ? 'OK' : 'WRONG', [where, result.problem].filter(Boolean).join('; ')]);
   }
+  // Sheet-only items: shown for completeness, not compared.
+  for (const field of SHEET_ONLY_FIELDS) {
+    const value = readValue(tab, field.sheet);
+    if (value) rows.push([label, field.name, value, '', 'INFO', 'Ribit has no matching field, so this is not compared']);
+  }
+
   // Messages: offers, figures, SMS days and event dates against Ribit's texts.
   for (const result of checkMessages(tab, details.messages)) {
     rows.push([label, result.field, result.sheet, result.ribit, result.ok ? 'OK' : 'WRONG', result.note]);
