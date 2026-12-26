@@ -4,7 +4,7 @@
 
 import type { Page } from 'playwright';
 import { openPage } from './browser.js';
-import { readValue, type BuildSheetTab, type SheetSource } from './buildsheet.js';
+import { isPlaceholder, readRawValue, readValue, type BuildSheetTab, type SheetSource } from './buildsheet.js';
 import { compareValues, normalizeText, type FieldType } from './compare.js';
 import type { Config } from './config.js';
 import { checkMessages } from './content-check.js';
@@ -81,6 +81,7 @@ export const SHEET_ONLY_FIELDS: { name: string; sheet: SheetSource }[] = [
   { name: 'Store Hours', sheet: { below: 'STORE HOURS' } },
   { name: 'Book Appts Between (special requests)', sheet: { below: 'BOOK APPTS BETWEEN - Special Requests' } },
   { name: 'ADF XML (CRM lead routing email)', sheet: { below: 'ADFXML - CRM Lead Routing Email' } },
+  { name: 'Sub-Admin Needed', sheet: { below: 'SUB-ADMIN NEEDED' } },
   { name: 'RVM Details', sheet: { below: 'RVM Details' } },
   { name: 'Data Source', sheet: { right: 'Data Source' } },
   { name: '3rd Party Automation (direct feed)', sheet: { right: 'If 3rd Party Automation - Direct Feed' } },
@@ -384,8 +385,12 @@ export async function checkTab(page: Page, config: Config, tab: BuildSheetTab, c
   }
   // Sheet-only items: shown for completeness, not compared.
   for (const field of SHEET_ONLY_FIELDS) {
-    const value = readValue(tab, field.sheet);
-    if (value) rows.push([label, field.name, value, '', 'INFO', 'Ribit has no matching field, so this is not compared']);
+    const value = readRawValue(tab, field.sheet);
+    if (!value) continue;
+    const note = isPlaceholder(value)
+      ? 'not filled in (still the template default); Ribit has no matching field'
+      : 'Ribit has no matching field, so this is not compared';
+    rows.push([label, field.name, value, '', 'INFO', note]);
   }
 
   // Messages: offers, figures, SMS days and event dates against Ribit's texts.

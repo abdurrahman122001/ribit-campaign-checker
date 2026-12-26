@@ -160,6 +160,27 @@ export type SheetSource =
   | { list: string }
   | { section: string; row: string };
 
+/**
+ * The value as written, template defaults included ("Select Vendor",
+ * "Unknown", "(NAME & EMAIL)"), for listing sheet-only items. A label's
+ * value may be up to 3 rows below it (a dropdown under an empty row).
+ */
+export function readRawValue(tab: BuildSheetTab, source: SheetSource): string {
+  if ('right' in source) return tab.right.get(labelKey(source.right)) ?? '';
+  if ('below' in source) {
+    const key = labelKey(source.below);
+    const label = tab.cells.find((cell) => labelKey(cell.text) === key);
+    if (label) {
+      for (let row = label.row + 1; row <= label.row + 3; row += 1) {
+        const value = tab.cells.find((cell) => cell.column === label.column && cell.row === row);
+        if (value) return value.text;
+      }
+    }
+    return tab.below.get(key) ?? '';
+  }
+  return readValue(tab, source);
+}
+
 export function readValue(tab: BuildSheetTab, source: SheetSource): string {
   if ('right' in source) {
     const value = tab.right.get(labelKey(source.right)) ?? '';
