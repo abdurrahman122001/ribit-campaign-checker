@@ -47,6 +47,9 @@ export const BUILD_SHEET_FIELDS: {
   { name: 'Email Notifications', sheet: { list: 'Email Notifications' }, ribit: 'Campaign Details > Campaign Manager Emails', type: 'emails' },
   { name: 'SMS Notifications', sheet: { list: 'SMS Notifications' }, ribit: 'Campaign Details > Campaign Manager Phone Numbers', type: 'phones' },
   { name: 'Master User Email', sheet: { right: 'Master User Email' }, ribit: 'Dealership Details > Email Address', type: 'text' },
+  // Ribit's Dealership Details are the master admin user's: its email is the
+  // Master User Email, and its contact number is the Master User Cell.
+  { name: 'Master User Cell', sheet: { right: 'Master User Cell' }, ribit: 'Dealership Details > Contact Number', type: 'phone' },
   { name: 'Dealer Address', sheet: { below: 'DEALER ADDRESS' }, ribit: 'Dealership Details > Location', type: 'address' },
   { name: 'Time Zone', sheet: { below: 'TIME ZONE' }, ribit: 'Dealership Details > Timezone', type: 'timezone' },
   { name: 'Sales User Name', sheet: { right: 'Sales User Name' }, ribit: 'Staff User Details > Name', type: 'text' },
