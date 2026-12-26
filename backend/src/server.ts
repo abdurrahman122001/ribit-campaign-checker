@@ -16,7 +16,7 @@ import { afterCheck, channels, readAlerts, readState, type Trigger } from './ale
 import { checkPassword, issueToken, recordFailure, tooManyFailures, verifyToken } from './auth.js';
 import { SESSION_FILE } from './browser.js';
 import { AUTH_DIR, DATA_DIR } from './paths.js';
-import { REPORT_FILE, inspectCampaign, interactiveLogin, runCheck, type CheckProgress } from './commands.js';
+import { REPORT_FILE, inspectCampaign, interactiveLogin, readSkipped, runCheck, type CheckProgress } from './commands.js';
 import { GOOGLE_SESSION_FILE, connectGoogle, googleSessionTime, serviceAccountEmail, sheetId } from './google-sheet.js';
 import { loginWithPassword, submitCode } from './ribit-login.js';
 import { readConfigFile, saveConfig, validateConfig, type Config } from './config.js';
@@ -153,6 +153,8 @@ async function status() {
     sheetUpdatedAt: sheetFile ? await fileTime(sheetFile) : null,
     mappingProblems,
     reportUpdatedAt: await fileTime(REPORT_FILE),
+    // Sheet tabs with no campaign in Ribit, which were not checked.
+    skipped: await readSkipped(),
     job
   };
 }

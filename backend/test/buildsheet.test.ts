@@ -34,8 +34,13 @@ test('links tabs to Ribit campaigns without guessing', () => {
   assert.equal(matchTab(tab('JLR Vancouver - November 2026'), campaigns).campaign?.url, 'u2');
   assert.equal(matchTab(tab('JLR Vancouver - November', 'Massive 2025 Clearance'), campaigns).campaign?.url, 'u4');
   assert.equal(matchTab(tab('JLR Vancouver - December', 'Massive Clearance'), campaigns).campaign?.url, 'u3');
-  assert.match(matchTab(tab('JLR Vancouver - January'), campaigns).problem ?? '', /created in January/);
-  assert.match(matchTab(tab('JLR Vancouver - December'), campaigns).problem ?? '', /2 Ribit campaigns could be this tab/);
+  const january = matchTab(tab('JLR Vancouver - January'), campaigns);
+  assert.match(january.problem ?? '', /created in January/);
+  assert.equal(january.notInRibit, true, 'no Ribit campaign: skipped, not a problem');
+  const ambiguous = matchTab(tab('JLR Vancouver - December'), campaigns);
+  assert.match(ambiguous.problem ?? '', /2 Ribit campaigns could be this tab/);
+  assert.ok(!ambiguous.notInRibit, 'several Ribit campaigns: still reported');
+  assert.equal(matchTab(tab('Other Dealer - March'), []).notInRibit, true);
   assert.equal(titleEvent('Private Sale Event, JLR Vancouver, March 3, Jessica'), 'Private Sale Event');
 });
 

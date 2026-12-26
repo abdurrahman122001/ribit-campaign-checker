@@ -185,6 +185,8 @@ export interface TabMatch {
   campaign?: RibitCampaign;
   how?: string;
   problem?: string;
+  /** No campaign for this tab exists in Ribit: the tab is skipped, not reported. */
+  notInRibit?: boolean;
 }
 
 /**
@@ -194,7 +196,7 @@ export interface TabMatch {
  */
 export function matchTab(tab: BuildSheetTab, campaigns: RibitCampaign[]): TabMatch {
   const listNames = (list: RibitCampaign[]) => list.slice(0, 5).map((c) => `"${c.name}" (${c.created})`).join(', ');
-  if (!campaigns.length) return { problem: 'no Ribit campaign with this dealer name was found' };
+  if (!campaigns.length) return { notInRibit: true, problem: 'no Ribit campaign with this dealer name was found' };
 
   let candidates = campaigns;
   const reasons: string[] = [];
@@ -228,7 +230,7 @@ export function matchTab(tab: BuildSheetTab, campaigns: RibitCampaign[]): TabMat
       reasons.push(period.year ? 'month and year' : 'month');
     } else if (!reasons.length) {
       const when = new Date(Date.UTC(2000, period.month, 1)).toLocaleString('en-US', { month: 'long', timeZone: 'UTC' }) + (period.year ? ` ${period.year}` : '');
-      return { problem: `no Ribit campaign for this dealer was created in ${when}. Dealer's campaigns: ${listNames(campaigns)}` };
+      return { notInRibit: true, problem: `no Ribit campaign for this dealer was created in ${when}` };
     }
   }
   if (candidates.length === 1 && reasons.length) {
@@ -237,7 +239,7 @@ export function matchTab(tab: BuildSheetTab, campaigns: RibitCampaign[]): TabMat
   }
   if (candidates.length === 1 && campaigns.length === 1) return { campaign: candidates[0], how: 'only campaign for this dealer' };
   if (candidates.length > 1) return { problem: `${candidates.length} Ribit campaigns could be this tab: ${listNames(candidates)}. Add its link under "campaignLinks" in field-mapping.json.` };
-  return { problem: `no Ribit campaign matched this tab's ${campaignName ? 'campaign name or ' : ''}month. Dealer's campaigns: ${listNames(campaigns)}` };
+  return { notInRibit: true, problem: `no Ribit campaign matched this tab's ${campaignName ? 'campaign name or ' : ''}month` };
 }
 
 export type ReportRow = [campaign: string, field: string, sheetValue: string, ribitValue: string, status: 'OK' | 'WRONG' | 'FIELD NOT FOUND' | 'ERROR', note: string];

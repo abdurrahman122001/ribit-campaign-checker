@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { dataFile } from './paths.js';
 import { chromium, type BrowserContext, type Page } from 'playwright';
@@ -317,6 +317,31 @@ export interface CheckResult {
   rows: ReportRow[];
   counts: Record<string, number>;
   blockedRequests: number;
+  /** Sheet tabs or rows with no campaign in Ribit: not checked. */
+  skipped: SkippedEntry[];
+}
+
+/**
+ * Ribit is what is checked: a sheet tab or row whose campaign does not exist
+ * in Ribit is skipped (not reported as a problem) and listed here.
+ */
+export interface SkippedEntry {
+  name: string;
+  reason: string;
+}
+
+export const SKIPPED_FILE = dataFile('skipped.json');
+
+export async function readSkipped(): Promise<SkippedEntry[]> {
+  try {
+    return JSON.parse(await readFile(SKIPPED_FILE, 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+async function writeSkipped(skipped: SkippedEntry[]): Promise<void> {
+  await writeFile(SKIPPED_FILE, JSON.stringify(skipped, null, 2));
 }
 
 /** Report rows for every tab of a build-sheet workbook. */
@@ -325,6 +350,7 @@ async function runBuildSheetCheck(tabs: BuildSheetTab[], config: Config, campaig
   if (!selected.length) throw new Error(campaignName ? `No tab named "${campaignName}" in the sheet.` : 'The sheet has no campaign tabs.');
 
   const report: ReportRow[] = [];
+  const skipped: SkippedEntry[] = [];
   // Tab label -> the Ribit campaign it was compared with (report columns).
   const links = new Map<string, TabLink>();
   const session = await openSession();
@@ -341,13 +367,16 @@ async function runBuildSheetCheck(tabs: BuildSheetTab[], config: Config, campaig
         if (!url) {
           const dealer = readValue(tab, { right: 'Dealer Name' });
           if (!dealer) {
-            report.push([label, 'Finding the Ribit campaign', '', '', 'ERROR', 'the tab has no Dealer Name']);
+            skipped.push({ name: label, reason: 'the tab has no Dealer Name, so it cannot be found in Ribit' });
             continue;
           }
           if (!byDealer.has(normalizeText(dealer))) byDealer.set(normalizeText(dealer), await searchCampaigns(session.page, dealer));
           const match = matchTab(tab, byDealer.get(normalizeText(dealer))!);
           if (!match.campaign) {
-            report.push([label, 'Finding the Ribit campaign', '', '', 'ERROR', match.problem ?? 'no matching Ribit campaign']);
+            // Not in Ribit: nothing to check. Several possible campaigns is
+            // a real problem: the campaign exists, but which one is unclear.
+            if (match.notInRibit) skipped.push({ name: label, reason: match.problem ?? 'no campaign in Ribit' });
+            else report.push([label, 'Finding the Ribit campaign', '', '', 'ERROR', match.problem ?? 'no matching Ribit campaign']);
             continue;
           }
           url = match.campaign.url;
@@ -359,6 +388,7 @@ async function runBuildSheetCheck(tabs: BuildSheetTab[], config: Config, campaig
       } catch (error) {
         if ((error as Error).name === 'LoginExpiredError') {
           await writeReport(report, links);
+          await writeSkipped(skipped);
           throw error;
         }
         report.push([label, '', '', '', 'ERROR', (error as Error).message]);
@@ -368,9 +398,10 @@ async function runBuildSheetCheck(tabs: BuildSheetTab[], config: Config, campaig
     await session.close();
   }
   await writeReport(report, links);
+  await writeSkipped(skipped);
   onProgress?.({ done: selected.length, total: selected.length, current: '' });
   const counts = report.reduce<Record<string, number>>((acc, row) => ({ ...acc, [row[4]]: (acc[row[4]] ?? 0) + 1 }), {});
-  return { rows: report, counts, blockedRequests: session.blockedRequests.length };
+  return { rows: report, counts, blockedRequests: session.blockedRequests.length, skipped };
 }
 
 /** Checks one campaign by name, or every campaign in the sheet, and writes report.csv. */
@@ -412,6 +443,7 @@ export async function runCheck(campaignName?: string, onProgress?: (progress: Ch
   }
 
   const report: ReportRow[] = [];
+  const skipped: SkippedEntry[] = [];
   const session = await openSession();
   try {
     for (const [i, row] of selected.entries()) {
@@ -421,7 +453,8 @@ export async function runCheck(campaignName?: string, onProgress?: (progress: Ch
       const url = /^https?:\/\//.test(cellUrl) ? cellUrl : (links[rows.indexOf(row)]?.[urlColumn] ?? cellUrl);
       onProgress?.({ done: i, total: selected.length, current: name });
       if (!/^https?:\/\//.test(url)) {
-        report.push([name, urlColumn, url, '', 'ERROR', 'missing or invalid campaign URL']);
+        // No Ribit link: no campaign in Ribit to check.
+        skipped.push({ name, reason: 'no Ribit campaign link in the sheet' });
         continue;
       }
       try {
@@ -444,7 +477,8 @@ export async function runCheck(campaignName?: string, onProgress?: (progress: Ch
   await writeReport(report);
   onProgress?.({ done: selected.length, total: selected.length, current: '' });
   const counts = report.reduce<Record<string, number>>((acc, row) => ({ ...acc, [row[4]]: (acc[row[4]] ?? 0) + 1 }), {});
-  return { rows: report, counts, blockedRequests: session.blockedRequests.length };
+  await writeSkipped(skipped);
+  return { rows: report, counts, blockedRequests: session.blockedRequests.length, skipped };
 }
 
 /** "check" command: runs the check and prints progress and totals. */
@@ -454,6 +488,7 @@ export async function check(campaignName?: string): Promise<void> {
   });
   console.log(`\nReport written to ${REPORT_FILE}`);
   console.log(Object.entries(result.counts).map(([status, count]) => `${status}: ${count}`).join('  '));
+  for (const entry of result.skipped) console.log(`Not in Ribit, not checked: ${entry.name} (${entry.reason})`);
   if (result.blockedRequests) console.log(`Blocked ${result.blockedRequests} write request(s) from the page.`);
 }
 
