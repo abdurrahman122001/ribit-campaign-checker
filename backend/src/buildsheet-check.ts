@@ -142,6 +142,8 @@ export interface RibitMessages {
   subject: string;
   /** Follow-up messages ("Day: 3 Type: SMS Content: ..."). */
   followUps: { day: number; type: string; content: string }[];
+  /** When follow-ups are sent, by day of the week ("Monday" -> "10:00 AM - 6:00 PM"). */
+  followSchedule: Record<string, string>;
 }
 
 export interface CampaignDetails {
@@ -168,12 +170,19 @@ export function readMessages(text: string, voice: string, subject: string, follo
   // separately (all of it, not just what is visible); see readCampaignDetails.
   const followUps = [...followText.matchAll(/Day:\s*(\d+)\s*Type:\s*(\w+)\s*Content:\s*([\s\S]*?)(?=\s*Day:\s*\d+\s*Type:|$)/g)]
     .map((m) => ({ day: Number(m[1]), type: m[2].toUpperCase(), content: m[3].trim() }));
+  // The follow-up send times come before the first "Day:" entry.
+  const scheduleText = followText.split(/Day:\s*\d+\s*Type:/)[0];
+  const followSchedule: Record<string, string> = {};
+  for (const m of scheduleText.matchAll(/(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\s*:\s*(\d{1,2}(?::\d{2})?\s*[AP]M\s*-\s*\d{1,2}(?::\d{2})?\s*[AP]M)/gi)) {
+    followSchedule[m[1][0].toUpperCase() + m[1].slice(1).toLowerCase()] = m[2];
+  }
   return {
     voice,
     sms: unnumber(between('SMS Content:', ['Email Content:', 'Email Subject:', 'Follow Ups'])),
     email: unnumber(between('Email Content:', ['Email Subject:', 'Follow Ups'])),
     subject: unnumber(subject),
-    followUps
+    followUps,
+    followSchedule
   };
 }
 

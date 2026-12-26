@@ -14,7 +14,7 @@
 
 import type { BuildSheetTab, SheetCell } from './buildsheet.js';
 import type { RibitMessages } from './buildsheet-check.js';
-import { normalizeText } from './compare.js';
+import { normalizeText, parseTimeRange } from './compare.js';
 
 export interface ContentResult {
   field: string;
@@ -325,6 +325,48 @@ export function checkSheetScriptFigures(tab: BuildSheetTab, messages: RibitMessa
   }));
 }
 
+const WEEK = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+/** 6. The sheet's follow-up schedule ("DROP STRATEGY - FOLLOW UP") against Ribit's follow-up send times. */
+export function checkFollowUpSchedule(tab: BuildSheetTab, messages: RibitMessages): ContentResult[] {
+  const planned = tab.sections.get('drop strategy - follow up');
+  if (!planned) return [];
+  const results: ContentResult[] = [];
+  for (const day of WEEK) {
+    const sheetValue = (planned.get(day.toLowerCase()) ?? '').trim();
+    if (!sheetValue || isPlaceholderText(sheetValue)) continue;
+    const ribitValue = messages.followSchedule[day];
+    if (!ribitValue) {
+      results.push({ field: `Follow-up times ${day}`, sheet: sheetValue, ribit: '', ok: false, note: `the sheet schedules follow-ups on ${day}; Ribit sends none that day` });
+      continue;
+    }
+    const a = parseTimeRange(sheetValue);
+    const b = parseTimeRange(ribitValue);
+    const ok = Boolean(a && b && a[0] === b[0] && a[1] === b[1]);
+    results.push({ field: `Follow-up times ${day}`, sheet: sheetValue, ribit: ribitValue, ok, note: ok ? '' : 'different times' });
+  }
+  return results;
+}
+
+function isPlaceholderText(value: string): boolean {
+  return /^\(.*\)$/.test(value) || /^>\s*\(/.test(value);
+}
+
+/** 7. How the caller introduces themselves ("Sales User Title") should be in Ribit's voice message. */
+export function checkSalesTitle(tab: BuildSheetTab, messages: RibitMessages): ContentResult[] {
+  const title = (tab.right.get('sales user title') ?? '').trim();
+  if (!title || isPlaceholderText(title) || !messages.voice) return [];
+  const coverage = keywordCoverage(title, messages.voice);
+  const ok = coverage >= 0.5;
+  return [{
+    field: 'Sales User Title (in voice message)',
+    sheet: title,
+    ribit: messages.voice,
+    ok,
+    note: ok ? '' : 'the voice message does not introduce the caller this way'
+  }];
+}
+
 /** All message checks for a tab that has offers, taglines, scripts or event dates. */
 export function checkMessages(tab: BuildSheetTab, messages: RibitMessages): ContentResult[] {
   const offers = checkOffers(tab, messages);
@@ -336,6 +378,8 @@ export function checkMessages(tab: BuildSheetTab, messages: RibitMessages): Cont
     ...checkSmsSequence(tab, messages),
     ...checkScripts(tab, messages),
     ...checkSheetScriptFigures(tab, messages),
-    ...checkEventDates(tab, messages)
+    ...checkEventDates(tab, messages),
+    ...checkFollowUpSchedule(tab, messages),
+    ...checkSalesTitle(tab, messages)
   ];
 }

@@ -9,7 +9,7 @@ const tab = (cells: [string, number, string][], extra: Partial<BuildSheetTab> = 
   cells: cells.map(([col, row, text]) => ({ column: 'DEFG'.indexOf(col) + 4, row, text })),
   ...extra
 });
-const messages = (m: Partial<RibitMessages>): RibitMessages => ({ voice: '', sms: '', email: '', subject: '', followUps: [], ...m });
+const messages = (m: Partial<RibitMessages>): RibitMessages => ({ voice: '', sms: '', email: '', subject: '', followUps: [], followSchedule: {}, ...m });
 
 // Texts as in the Example Motors sheet and Ribit (shortened where it does not matter).
 const octoberTab = tab([
@@ -154,4 +154,25 @@ test('follow-ups are read from the collapsed section text', async () => {
   assert.equal(result.sms, 'Hi there');
   assert.equal(result.subject, 'Hello');
   assert.deepEqual(result.followUps.map((f) => [f.day, f.type, f.content]), [[3, 'SMS', 'Hi {contact_name}, just checking back in.'], [7, 'SMS', 'Hi again.']]);
+});
+
+test('6. follow-up schedule: a Sunday in the sheet that Ribit does not send on', async () => {
+  const { checkFollowUpSchedule } = await import('../src/content-check.js');
+  const { readMessages } = await import('../src/buildsheet-check.js');
+  const ribit = readMessages('', '', '', 'Normal Follow Up (SMS) ▶ Monday: 10:00 AM - 6:00 PM Friday: 10:00 AM - 5:00 PM Saturday: 10:00 AM - 5:00 PM Day: 2 Type: SMS Content: Hi.');
+  assert.deepEqual(ribit.followSchedule, { Monday: '10:00 AM - 6:00 PM', Friday: '10:00 AM - 5:00 PM', Saturday: '10:00 AM - 5:00 PM' });
+  const sheet = tab([], { sections: new Map([['drop strategy - follow up', new Map([['monday', '10 - 6 pm'], ['friday', '10 - 6 pm'], ['saturday', '10 - 5 pm'], ['sunday', '12 pm - 4 pm']])]]) });
+  const results = checkFollowUpSchedule(sheet, ribit);
+  assert.deepEqual(results.map((r) => [r.field, r.ok]), [
+    ['Follow-up times Monday', true], ['Follow-up times Friday', false], ['Follow-up times Saturday', true], ['Follow-up times Sunday', false]
+  ]);
+});
+
+test('7. sales user title should be how the voice message introduces the caller', async () => {
+  const { checkSalesTitle } = await import('../src/content-check.js');
+  const sheet = tab([], { right: new Map([['sales user title', 'Calling on Behalf of Pat Lee, General Manager']]) });
+  assert.equal(checkSalesTitle(sheet, messages({ voice: 'Hi, it is Sam calling on behalf of Pat Lee, General Manager at Example Motors.' }))[0].ok, true);
+  assert.equal(checkSalesTitle(sheet, messages({ voice: 'Hi, this is Sam calling on behalf of Example Motors.' }))[0].ok, false);
+  const coordinator = tab([], { right: new Map([['sales user title', 'Sales Appointment Coordinator']]) });
+  assert.equal(checkSalesTitle(coordinator, messages({ voice: "I'm the sales appointment coordinator calling on behalf of Pat." }))[0].ok, true);
 });
