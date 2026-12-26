@@ -12,7 +12,8 @@
 import { chmod, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { basename } from 'node:path';
-import { afterCheck, channels, readAlerts, readState, type Trigger } from './alerts.js';
+import { afterCheck, channels, notify, readAlerts, readState, type Trigger } from './alerts.js';
+import { touchRibitSession, type RibitLoginState } from './keep-alive.js';
 import { checkPassword, issueToken, recordFailure, tooManyFailures, verifyToken } from './auth.js';
 import { SESSION_FILE } from './browser.js';
 import { AUTH_DIR, DATA_DIR } from './paths.js';
@@ -48,6 +49,13 @@ const TRUST_PROXY = process.env.TRUST_PROXY === 'true';
 const CHECK_EVERY_HOURS = Number(process.env.CHECK_EVERY_HOURS ?? (DEPLOYED ? 6 : 0)) || 0;
 // The first automatic check after the server starts, when it has never checked.
 const FIRST_CHECK_DELAY_MS = 5 * 60 * 1000;
+// Ribit ends idle logins quickly; the saved one is used this often to keep it.
+const KEEP_ALIVE_MS = 10 * 60 * 1000;
+let ribitLogin: { state: RibitLoginState; checkedAt: string | null } = { state: 'unknown', checkedAt: null };
+// Ribit sometimes shows its login page briefly although the login is still
+// valid; a check that hit it is then retried soon instead of 6 hours later.
+const RETRY_AFTER_MS = 15 * 60 * 1000;
+let retryAt: number | null = null;
 const STARTED_AT = Date.now();
 
 interface Job {
@@ -148,6 +156,8 @@ async function status() {
     })(),
     alerts: { channels: channels(), recent: (await readAlerts()).slice(0, 10) },
     sessionSavedAt: await fileTime(SESSION_FILE),
+    // 'expired' once Ribit has ended the saved login.
+    ribitLogin,
     sheet,
     sheetError,
     sheetUpdatedAt: sheetFile ? await fileTime(sheetFile) : null,
@@ -182,10 +192,23 @@ function startCheck(name?: string, trigger: Trigger = 'manual'): Job {
     current.progress = progress;
   }).then(async (result) => {
     finishJob(current);
+    if (!name) retryAt = null;
     // Only full checks are compared with the previous one for alerts.
     if (!name) await afterCheck(trigger, { rows: result.rows }).catch((error) => console.error('Alert failed:', error));
   }, async (error: Error) => {
     finishJob(current, error);
+    if (error.name === 'LoginExpiredError' && DEPLOYED) {
+      // Test the login again before calling it expired.
+      const state = await touchRibitSession();
+      ribitLogin = { state, checkedAt: new Date().toISOString() };
+      if (state !== 'expired') {
+        retryAt = Date.now() + RETRY_AFTER_MS;
+        console.warn(`Check hit Ribit's login page but the login is still ${state}; retrying at ${new Date(retryAt).toISOString()}`);
+        return;
+      }
+    } else if (error.name === 'LoginExpiredError') {
+      ribitLogin = { state: 'expired', checkedAt: new Date().toISOString() };
+    }
     if (!name) await afterCheck(trigger, { error }).catch((e) => console.error('Alert failed:', e));
   });
   return current;
@@ -199,10 +222,31 @@ async function nextScheduledCheck(): Promise<number | null> {
   return lastRunAt ? Date.parse(lastRunAt) + CHECK_EVERY_HOURS * 3600 * 1000 : STARTED_AT + FIRST_CHECK_DELAY_MS;
 }
 
+/** Keeps the Ribit login alive; reports once when Ribit has ended it. */
+async function keepRibitAlive(): Promise<void> {
+  if (job?.running || !(await fileTime(SESSION_FILE))) return;
+  const state = await touchRibitSession();
+  const wasExpired = ribitLogin.state === 'expired';
+  ribitLogin = { state, checkedAt: new Date().toISOString() };
+  if (state === 'expired' && !wasExpired) {
+    console.log('Ribit login expired');
+    await notify('schedule', 'failure', 'Ribit login expired', ['Ribit logged the checker out. Open the app and log in to Ribit again; automatic checks are paused until then.'], true)
+      .catch((error) => console.error('Alert failed:', error));
+  }
+}
+
 /** Runs the automatic check once it is due (checked every minute). */
 async function scheduleTick(): Promise<void> {
+  if (retryAt !== null && Date.now() >= retryAt && !job?.running && ribitLogin.state !== 'expired') {
+    retryAt = null;
+    console.log('Retrying the check that hit Ribit\'s login page');
+    startCheck(undefined, 'schedule');
+    return;
+  }
   const due = await nextScheduledCheck();
   if (due === null || Date.now() < due || job?.running) return;
+  // A check with an expired Ribit login would only fail; wait for a new login.
+  if (ribitLogin.state === 'expired') return;
   try {
     console.log(`Automatic check starting (every ${CHECK_EVERY_HOURS} h)`);
     startCheck(undefined, 'schedule');
@@ -239,6 +283,7 @@ async function api(req: IncomingMessage, res: ServerResponse, path: string): Pro
     const file = kind === 'ribit' ? SESSION_FILE : GOOGLE_SESSION_FILE;
     await writeFile(file, JSON.stringify(state));
     await chmod(file, 0o600);
+    if (kind === 'ribit') ribitLogin = { state: 'ok', checkedAt: new Date().toISOString() };
     const checking = await checkAllIfReady('login');
     return send(res, 200, { saved: kind, checking });
   }
@@ -347,6 +392,7 @@ async function api(req: IncomingMessage, res: ServerResponse, path: string): Pro
         ? await loginWithPassword(String(body.email || ''), String(body.password || ''))
         : await submitCode(String(body.code || ''));
       finishJob(current);
+      if (result.status === 'logged-in') ribitLogin = { state: 'ok', checkedAt: new Date().toISOString() };
       const checking = result.status === 'logged-in' ? await checkAllIfReady('login') : false;
       return send(res, 200, { ...result, checking });
     } catch (error) {
@@ -452,5 +498,9 @@ server.listen(PORT, HOST, () => {
   if (CHECK_EVERY_HOURS) {
     console.log(`Automatic checks every ${CHECK_EVERY_HOURS} h; alerts via: ${channels().join(', ') || 'the app only'}`);
     setInterval(() => void scheduleTick(), 60 * 1000).unref();
+  }
+  if (DEPLOYED) {
+    void keepRibitAlive();
+    setInterval(() => void keepRibitAlive(), KEEP_ALIVE_MS).unref();
   }
 });

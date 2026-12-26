@@ -10,7 +10,7 @@ export const RIBIT_URL = 'https://app.ribit.ai';
 
 /** Thrown when the saved session no longer logs in. */
 export class LoginExpiredError extends Error {
-  constructor(message = 'Your Ribit login has expired or is missing. Run "npm run login" and log in again.') {
+  constructor(message = 'Your Ribit login has expired or is missing. Log in to Ribit again (in the app, or with "npm run login").') {
     super(message);
     this.name = 'LoginExpiredError';
   }
@@ -89,7 +89,11 @@ export async function openPage(page: Page, url: string, waitForSelector?: string
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
   // Single-page apps keep loading data after the document is ready.
   await page.waitForLoadState('networkidle', { timeout: 20_000 }).catch(() => {});
-  if (await isLoginPage(page)) throw new LoginExpiredError();
+  if (await isLoginPage(page)) {
+    // Logged for diagnosis: which page Ribit showed instead of the one asked for.
+    console.warn(`Ribit showed its login page for ${url} (landed on ${page.url()})`);
+    throw new LoginExpiredError();
+  }
   if (waitForSelector) {
     await page.waitForSelector(waitForSelector, { timeout: 30_000 });
   }

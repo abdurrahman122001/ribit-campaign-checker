@@ -121,6 +121,11 @@ async function deliver(alert: Omit<Alert, 'sent'>): Promise<string[]> {
   return sent;
 }
 
+/** Records a one-off alert (e.g. the Ribit login expired), sent to Slack/email when `send`. */
+export async function notify(trigger: Trigger, level: Alert['level'], title: string, lines: string[], send: boolean): Promise<void> {
+  await record({ at: new Date().toISOString(), trigger, level, title, lines }, send);
+}
+
 async function record(alert: Omit<Alert, 'sent'>, send: boolean): Promise<void> {
   const sent = send ? await deliver(alert) : [];
   const alerts = [{ ...alert, sent }, ...(await readAlerts())].slice(0, KEEP_ALERTS);
