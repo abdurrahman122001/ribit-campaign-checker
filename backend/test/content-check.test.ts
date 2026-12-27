@@ -176,3 +176,11 @@ test('7. sales user title should be how the voice message introduces the caller'
   const coordinator = tab([], { right: new Map([['sales user title', 'Sales Appointment Coordinator']]) });
   assert.equal(checkSalesTitle(coordinator, messages({ voice: "I'm the sales appointment coordinator calling on behalf of Pat." }))[0].ok, true);
 });
+
+test('found offers show Ribit\'s own sentence, not just where it was found', () => {
+  const results = checkOffers(octoberTab, octoberRibit);
+  const spin = results.find((r) => r.sheet.startsWith('Spin & Win'))!;
+  assert.equal(spin.ribit, '"You can also enjoy 20% off genuine parts and accessories, plus spin and win with every purchase." (voice message)');
+  const lease = results.find((r) => r.sheet.startsWith('lease payments'))!;
+  assert.match(lease.ribit, /^"You may qualify for additional loyalty savings of up to \$10,000, lease payments starting from \$499 per month.*" \(voice message; also in SMS\)$/);
+});

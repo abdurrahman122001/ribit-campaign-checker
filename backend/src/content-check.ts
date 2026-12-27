@@ -85,6 +85,40 @@ function ribitSources(messages: RibitMessages): Source[] {
   ].filter((source) => source.text);
 }
 
+/** Sentences of a message; email bullet lists ("- Spin & Win ...") count as sentences. */
+function sentencesOf(text: string): string[] {
+  return text
+    .split(/(?<=[.!?])\s+|\s+[-•]\s+(?=[A-Z0-9$])/)
+    .map((sentence) => sentence.trim())
+    .filter(Boolean);
+}
+
+/** The sentence of `text` that best shows a fact, shortened to a readable length. */
+function snippet(text: string, score: (sentence: string) => number): string {
+  let best = '';
+  let bestScore = 0;
+  for (const sentence of sentencesOf(text)) {
+    const value = score(sentence);
+    if (value > bestScore) {
+      best = sentence;
+      bestScore = value;
+    }
+  }
+  if (!best) return '';
+  return best.length > 240 ? `${best.slice(0, 237)}…` : best;
+}
+
+/** Ribit's own words for something found in its messages: the sentence, the message it came from, and where else it appears. */
+function quoteFrom(found: Source[], score: (sentence: string) => number): string {
+  for (const source of found) {
+    const quote = snippet(source.text, score);
+    if (!quote) continue;
+    const others = found.filter((other) => other !== source).map((other) => other.name);
+    return `"${quote}" (${source.name}${others.length ? `; also in ${others.join(', ')}` : ''})`;
+  }
+  return `mentioned in: ${found.map((source) => source.name).join(', ')}`;
+}
+
 /** Long cells full of conditions ("*Savings ... OAC ... DL #") are fine print, not offers. */
 function isFinePrint(text: string): boolean {
   return text.length > 180 || /\b(OAC|conditions apply|see dealership|DL\s*#)/i.test(text);
@@ -142,10 +176,19 @@ export function checkOffers(tab: BuildSheetTab, messages: RibitMessages): Conten
       return keywordCoverage(text, source.text) >= 0.5;
     });
     const label = clean(text);
+    // How well a Ribit sentence shows this offer: its figures, else its words.
+    const score = (sentence: string) => {
+      if (money.length || percents.length) {
+        const m = moneyIn(sentence);
+        const p = percentsIn(sentence);
+        return money.filter((v) => m.includes(v)).length + percents.filter((v) => p.includes(v)).length + keywordCoverage(text, sentence);
+      }
+      return keywordCoverage(text, sentence);
+    };
     return {
       field: `${kind === 'tagline' ? 'Tagline' : 'Offer'}: ${label.length > 60 ? `${label.slice(0, 57)}…` : label}`,
       sheet: label,
-      ribit: found.length ? `mentioned in: ${found.map((s) => s.name).join(', ')}` : '',
+      ribit: found.length ? quoteFrom(found, score) : '',
       ok: found.length > 0,
       note: found.length ? '' : `not mentioned in any Ribit message (voice, SMS, email, subject, follow-ups)`
     };
@@ -166,15 +209,20 @@ export function checkRibitFigures(tab: BuildSheetTab, messages: RibitMessages): 
   ].join('\n');
   const sheetMoney = new Set(moneyIn(sheetText));
   const sheetPercents = new Set(percentsIn(sheetText));
-  const extra = new Map<string, Set<string>>();
+  const extra = new Map<string, { sources: Source[]; has: (sentence: string) => number }>();
+  const add = (figure: string, source: Source, has: (sentence: string) => number) => {
+    const entry = extra.get(figure) ?? { sources: [], has };
+    if (!entry.sources.includes(source)) entry.sources.push(source);
+    extra.set(figure, entry);
+  };
   for (const source of ribitSources(messages)) {
-    for (const value of moneyIn(source.text)) if (!sheetMoney.has(value)) extra.set(formatMoney(value), (extra.get(formatMoney(value)) ?? new Set()).add(source.name));
-    for (const value of percentsIn(source.text)) if (!sheetPercents.has(value)) extra.set(`${value}%`, (extra.get(`${value}%`) ?? new Set()).add(source.name));
+    for (const value of moneyIn(source.text)) if (!sheetMoney.has(value)) add(formatMoney(value), source, (sentence) => Number(moneyIn(sentence).includes(value)));
+    for (const value of percentsIn(source.text)) if (!sheetPercents.has(value)) add(`${value}%`, source, (sentence) => Number(percentsIn(sentence).includes(value)));
   }
-  return [...extra].map(([figure, where]) => ({
+  return [...extra].map(([figure, { sources: where, has }]) => ({
     field: `Figure only in Ribit: ${figure}`,
     sheet: '',
-    ribit: `${figure} in: ${[...where].join(', ')}`,
+    ribit: quoteFrom(where, has),
     ok: false,
     note: 'Ribit\'s message mentions this figure, but the build sheet does not'
   }));
@@ -266,10 +314,11 @@ export function checkEventDates(tab: BuildSheetTab, messages: RibitMessages): Co
     if (seen.has(key)) continue;
     seen.add(key);
     const ok = mentionsDate(ribitText, date.month, date.days);
+    const sources = ribitSources(messages).filter((source) => mentionsDate(source.text, date.month, date.days));
     results.push({
       field: `Event date: ${date.label}`,
       sheet: date.label,
-      ribit: ok ? 'mentioned in Ribit\'s messages' : '',
+      ribit: ok ? quoteFrom(sources, (sentence) => Number(mentionsDate(sentence, date.month, date.days))) : '',
       ok,
       note: ok ? '' : 'the sheet gives this date; no Ribit message mentions it'
     });
