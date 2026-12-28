@@ -15,8 +15,9 @@ import { normalizeText } from './compare.js';
 import { dataFile } from './paths.js';
 
 const CACHE_FILE = dataFile('ai-image-cache.json');
-// Icons and tiny images are not campaign content.
-const MIN_IMAGE_BYTES = 20 * 1024;
+// Only empty or broken images are skipped; even small ones are read once
+// (cheap, and cached), so no content can be missed for being small.
+const MIN_IMAGE_BYTES = 1024;
 // The API takes images up to about 20 MB; build sheet images are far smaller.
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024;
 
