@@ -372,11 +372,21 @@ const isRvmScheduleField = (field: (typeof BUILD_SHEET_FIELDS)[number]) => 'sect
 export function compareTab(config: Config, tab: BuildSheetTab, details: CampaignDetails, label: string): ReportRow[] {
   const rows: ReportRow[] = [];
   // A drop schedule left blank in the sheet is reported once, as a whole.
-  const rvmScheduleBlank = BUILD_SHEET_FIELDS.filter(isRvmScheduleField).every((field) => !readValue(tab, field.sheet));
+  // A blank field in the sheet may still be found by the AI (unlabelled cell).
+  const aiValue = (field: (typeof BUILD_SHEET_FIELDS)[number]): { value: string; cell: string } | undefined => {
+    if (isRvmScheduleField(field) && field.name.startsWith('RVM Drops ')) return tab.ai?.rvmSchedule[field.name.replace('RVM Drops ', '')] ? { value: tab.ai.rvmSchedule[field.name.replace('RVM Drops ', '')].value, cell: tab.ai.rvmSchedule[field.name.replace('RVM Drops ', '')].cell } : undefined;
+    const found = tab.ai?.fields[field.name];
+    return found ? { value: found.value, cell: found.cell } : undefined;
+  };
+  const sheetOrAi = (field: (typeof BUILD_SHEET_FIELDS)[number]) => readValue(tab, field.sheet) || aiValue(field)?.value || '';
+  const rvmScheduleBlank = BUILD_SHEET_FIELDS.filter(isRvmScheduleField).every((field) => !sheetOrAi(field));
   for (const field of BUILD_SHEET_FIELDS) {
     if (rvmScheduleBlank && isRvmScheduleField(field)) continue;
-    const fullValue = readValue(tab, field.sheet);
+    const ruled = readValue(tab, field.sheet);
+    const ai = ruled ? undefined : aiValue(field);
+    const fullValue = ruled || ai?.value || '';
     const sheetValue = field.sheetPart ? field.sheetPart(fullValue) : fullValue;
+    const aiNote = ai ? `found by AI in ${ai.cell}` : '';
     const rawRibit = ribitField(details.fields, field.ribit);
     const ribitValue = rawRibit !== undefined && field.ribitPart ? field.ribitPart(rawRibit) : rawRibit;
     // Blank in the sheet (or still a template hint such as "BDC # /
@@ -408,7 +418,7 @@ export function compareTab(config: Config, tab: BuildSheetTab, details: Campaign
       ribitDateOrder: config.dateOrder.ribit
     });
     const where = field.ribit === 'scheduler:drops' ? 'Ribit "Scheduler Details" (number after each day)' : `Ribit "${field.ribit.replace(/\*$/, '')}"`;
-    rows.push([label, field.name, sheetValue, ribitValue, result.match ? 'OK' : 'WRONG', [where, result.problem].filter(Boolean).join('; ')]);
+    rows.push([label, field.name, sheetValue, ribitValue, result.match ? 'OK' : 'WRONG', [where, result.problem, aiNote].filter(Boolean).join('; ')]);
   }
   // Sheet-only items: shown for completeness, not compared.
   for (const field of SHEET_ONLY_FIELDS) {

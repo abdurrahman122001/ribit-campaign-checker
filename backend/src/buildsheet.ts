@@ -29,8 +29,14 @@ export interface BuildSheetTab {
   sections: Map<string, Map<string, string>>;
   /** Every non-empty cell in columns D-G (offers, taglines, fine print). */
   cells: SheetCell[];
+  /** Every non-empty cell in columns A-G, with its address (what the AI reads). */
+  allCells?: { address: string; text: string }[];
   /** Message scripts: column I next to an "RVM >>", "SMS >>" or "EMAIL >>" label in H. */
-  scripts: { kind: 'rvm' | 'sms' | 'email'; text: string }[];
+  scripts: { kind: 'rvm' | 'sms' | 'email'; text: string; aiCell?: string }[];
+  /** Images placed on the tab (email or mailer designs, photos), with the cell they sit at. */
+  images?: { id: string; anchor: string; extension: string; data: Buffer }[];
+  /** What the AI found in cells the rules could not place (see ai-extract.ts). */
+  ai?: import('./ai-extract.js').AiFindings;
 }
 
 export interface SheetCell {
@@ -62,7 +68,19 @@ function looksLikeContact(value: string): boolean {
   return /\S+@\S+\.\S+/.test(value) || value.replace(/\D/g, '').length >= 7;
 }
 
-function readTab(worksheet: ExcelJS.Worksheet): BuildSheetTab {
+function readImages(worksheet: ExcelJS.Worksheet, workbook: ExcelJS.Workbook): NonNullable<BuildSheetTab['images']> {
+  return worksheet.getImages().flatMap((image) => {
+    const media = workbook.getImage(Number(image.imageId)) as { buffer?: ArrayBuffer | Buffer; extension?: string } | undefined;
+    if (!media?.buffer) return [];
+    const corner = image.range.tl as unknown as { nativeCol?: number; nativeRow?: number; col?: number; row?: number };
+    const col = Math.floor(corner.nativeCol ?? corner.col ?? 0);
+    const row = Math.floor(corner.nativeRow ?? corner.row ?? 0) + 1;
+    const anchor = `${String.fromCharCode(65 + Math.min(col, 25))}${row}`;
+    return [{ id: String(image.imageId), anchor, extension: media.extension ?? 'png', data: Buffer.from(media.buffer as ArrayBuffer) }];
+  });
+}
+
+function readTab(worksheet: ExcelJS.Worksheet, workbook?: ExcelJS.Workbook): BuildSheetTab {
   const grid: string[][] = [];
   for (let r = 1; r <= worksheet.rowCount; r += 1) {
     const row = worksheet.getRow(r);
@@ -111,10 +129,13 @@ function readTab(worksheet: ExcelJS.Worksheet): BuildSheetTab {
     if (a && b && !right.has(labelKey(a))) right.set(labelKey(a), b);
   }
   const cells: SheetCell[] = [];
+  const allCells: { address: string; text: string }[] = [];
   for (let r = 1; r < grid.length; r += 1) {
-    for (const c of [4, 5, 6, 7]) {
+    for (const c of READ_COLUMNS) {
       const text = grid[r]?.[c] ?? '';
-      if (text) cells.push({ column: c, row: r, text });
+      if (!text) continue;
+      allCells.push({ address: `${'ABCDEFG'[c - 1]}${r}`, text });
+      if (c >= 4) cells.push({ column: c, row: r, text });
     }
   }
 
@@ -129,7 +150,8 @@ function readTab(worksheet: ExcelJS.Worksheet): BuildSheetTab {
     const kind = label[1].toLowerCase() as 'rvm' | 'sms' | 'email';
     if (text && !scripts.some((s) => s.kind === kind && s.text === text)) scripts.push({ kind, text });
   }
-  return { name: worksheet.name, hidden: worksheet.state !== 'visible', right, below, lists, sections, cells, scripts };
+  const images = workbook ? readImages(worksheet, workbook) : [];
+  return { name: worksheet.name, hidden: worksheet.state !== 'visible', right, below, lists, sections, cells, allCells, scripts, images };
 }
 
 /** True when the workbook is a build sheet: "DEALER NAME" in column A near the top. */
@@ -149,7 +171,7 @@ export async function readBuildSheet(file: string): Promise<BuildSheetTab[] | nu
   if (!isBuildSheet(workbook)) return null;
   return workbook.worksheets
     .filter((worksheet) => !/template/i.test(worksheet.name) && worksheet.actualRowCount > 0)
-    .map(readTab)
+    .map((worksheet) => readTab(worksheet, workbook))
     .filter((tab) => tab.right.has('dealer name'));
 }
 

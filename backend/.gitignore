@@ -10,3 +10,9 @@ inspect-output/
 ui/dist/
 # Secrets
 .env
+# Data written by the checker (contains sheet content)
+ai-cache.json
+ai-image-cache.json
+check-state.json
+alerts.json
+skipped.json

@@ -131,7 +131,26 @@ function isFinePrint(text: string): boolean {
  * with at least two dollar amounts or percentages (an offer list), and the
  * lines under a "Taglines:" cell. Fine print, names and stray dates are left out.
  */
-export function offerLines(tab: BuildSheetTab): { text: string; kind: 'offer' | 'tagline' }[] {
+export function offerLines(tab: BuildSheetTab): { text: string; kind: 'offer' | 'tagline'; aiSource?: string }[] {
+  const ruled = ruleOfferLines(tab);
+  if (!tab.ai) return ruled;
+  // AI findings (unlabelled cells, email/mailer images) add offers and
+  // taglines the rules did not find; the same offer is not listed twice.
+  const facts = (text: string) => [...moneyIn(text), ...percentsIn(text).map((p) => `${p}%`)].sort().join(',');
+  const known = new Set(ruled.map((line) => facts(line.text) || keywords(line.text).join(' ')));
+  const extra: { text: string; kind: 'offer' | 'tagline'; aiSource?: string }[] = [];
+  for (const [items, kind] of [[tab.ai.offers, 'offer'], [tab.ai.taglines, 'tagline']] as const) {
+    for (const item of items) {
+      const id = facts(item.value) || keywords(item.value).join(' ');
+      if (!id || known.has(id)) continue;
+      known.add(id);
+      extra.push({ text: item.value, kind, aiSource: item.cell });
+    }
+  }
+  return [...ruled, ...extra];
+}
+
+function ruleOfferLines(tab: BuildSheetTab): { text: string; kind: 'offer' | 'tagline'; aiSource?: string }[] {
   const byColumn = new Map<number, SheetCell[]>();
   for (const cell of tab.cells) byColumn.set(cell.column, [...(byColumn.get(cell.column) ?? []), cell]);
   const lines: { text: string; kind: 'offer' | 'tagline' }[] = [];
@@ -165,7 +184,7 @@ export function offerLines(tab: BuildSheetTab): { text: string; kind: 'offer' | 
 /** 1. Every offer and tagline in the sheet appears in Ribit's messages. */
 export function checkOffers(tab: BuildSheetTab, messages: RibitMessages): ContentResult[] {
   const sources = ribitSources(messages);
-  return offerLines(tab).map(({ text, kind }) => {
+  return offerLines(tab).map(({ text, kind, aiSource }) => {
     const money = moneyIn(text);
     const percents = percentsIn(text);
     const found = sources.filter((source) => {
@@ -192,7 +211,7 @@ export function checkOffers(tab: BuildSheetTab, messages: RibitMessages): Conten
       sheet: label,
       ribit: found.length ? quoteFrom(found, score) : '',
       ok: found.length > 0,
-      note: found.length ? '' : `not mentioned in any Ribit message (voice, SMS, email, subject, follow-ups)`
+      note: [found.length ? '' : 'not mentioned in any Ribit message (voice, SMS, email, subject, follow-ups)', aiSource ? `found by AI in ${aiSource}` : ''].filter(Boolean).join('; ')
     };
   });
 }
@@ -323,6 +342,15 @@ export function checkEventDates(tab: BuildSheetTab, messages: RibitMessages): Co
   const seen = new Set<string>();
   const ribitText = ribitSources(messages).map((s) => s.text).join('\n');
   const results: ContentResult[] = [];
+  const sourceOf = new Map<string, string>();
+  const ruled = new Set(texts.flatMap(eventDatesIn).map((date) => `${date.month}:${date.days.join('-')}`));
+  for (const found of tab.ai?.eventDates ?? []) {
+    for (const date of eventDatesIn(found.value)) {
+      const key = `${date.month}:${date.days.join('-')}`;
+      if (!ruled.has(key)) sourceOf.set(key, found.cell);
+    }
+    texts.push(found.value);
+  }
   for (const date of texts.flatMap(eventDatesIn)) {
     const key = `${date.month}:${date.days.join('-')}`;
     if (seen.has(key)) continue;
@@ -334,7 +362,7 @@ export function checkEventDates(tab: BuildSheetTab, messages: RibitMessages): Co
       sheet: date.label,
       ribit: ok ? quoteFrom(sources, (sentence) => Number(mentionsDate(sentence, date.month, date.days))) : '',
       ok,
-      note: ok ? '' : 'the sheet gives this date; no Ribit message mentions it'
+      note: [ok ? '' : 'the sheet gives this date; no Ribit message mentions it', sourceOf.has(key) ? `found by AI in ${sourceOf.get(key)}` : ''].filter(Boolean).join('; ')
     });
   }
   return results;
@@ -366,7 +394,7 @@ export function checkScripts(tab: BuildSheetTab, messages: RibitMessages): Conte
       sheet: planned,
       ribit: actual,
       ok: coverage >= 0.6,
-      note: coverage >= 0.6 ? '' : `worded differently (${Math.round(coverage * 100)}% of the sheet's words are in Ribit's ${label.toLowerCase()})`
+      note: [coverage >= 0.6 ? '' : `worded differently (${Math.round(coverage * 100)}% of the sheet's words are in Ribit's ${label.toLowerCase()})`, script.aiCell ? `script found by AI in ${script.aiCell}` : ''].filter(Boolean).join('; ')
     });
   }
   return results;
@@ -396,8 +424,13 @@ const WEEK = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'
 
 /** 6. The sheet's follow-up schedule ("DROP STRATEGY - FOLLOW UP") against Ribit's follow-up send times. */
 export function checkFollowUpSchedule(tab: BuildSheetTab, messages: RibitMessages): ContentResult[] {
-  const planned = tab.sections.get('drop strategy - follow up');
-  const blank = !planned || WEEK.every((day) => { const v = (planned.get(day.toLowerCase()) ?? '').trim(); return !v || isPlaceholderText(v); });
+  let planned = tab.sections.get('drop strategy - follow up');
+  let blank = !planned || WEEK.every((day) => { const v = (planned!.get(day.toLowerCase()) ?? '').trim(); return !v || isPlaceholderText(v); });
+  const aiSchedule = tab.ai?.followUpSchedule ?? {};
+  if (blank && Object.keys(aiSchedule).length) {
+    planned = new Map(Object.entries(aiSchedule).map(([day, found]) => [day.toLowerCase(), found.value]));
+    blank = false;
+  }
   if (blank) {
     const days = Object.entries(messages.followSchedule);
     return days.length ? [{
@@ -424,7 +457,8 @@ export function checkFollowUpSchedule(tab: BuildSheetTab, messages: RibitMessage
     const a = parseTimeRange(sheetValue);
     const b = parseTimeRange(ribitValue);
     const ok = Boolean(a && b && a[0] === b[0] && a[1] === b[1]);
-    results.push({ field: `Follow-up times ${day}`, sheet: sheetValue, ribit: ribitValue, ok, note: ok ? '' : 'different times' });
+    const ai = aiSchedule[day] && !tab.sections.get('drop strategy - follow up')?.get(day.toLowerCase()) ? `found by AI in ${aiSchedule[day].cell}` : '';
+    results.push({ field: `Follow-up times ${day}`, sheet: sheetValue, ribit: ribitValue, ok, note: [ok ? '' : 'different times', ai].filter(Boolean).join('; ') });
   }
   return results;
 }
@@ -452,7 +486,15 @@ export function checkSalesTitle(tab: BuildSheetTab, messages: RibitMessages): Co
  * The brand and event name the messages should use, from the sheet's
  * "SCRIPTING DETAILS:" block (e.g. "EXAMPLE NORTH", "Holiday Sales Event").
  */
-export function scriptingHeader(tab: BuildSheetTab): { brand?: string; event?: string } {
+export function scriptingHeader(tab: BuildSheetTab): { brand?: string; event?: string; aiSource?: string } {
+  const ruled = ruleScriptingHeader(tab);
+  const brand = ruled.brand ?? tab.ai?.brand?.value;
+  const event = ruled.event ?? tab.ai?.eventName?.value;
+  const sources = [!ruled.brand && tab.ai?.brand ? `brand found by AI in ${tab.ai.brand.cell}` : '', !ruled.event && tab.ai?.eventName ? `event name found by AI in ${tab.ai.eventName.cell}` : ''].filter(Boolean);
+  return { brand, event, ...(sources.length ? { aiSource: sources.join('; ') } : {}) };
+}
+
+function ruleScriptingHeader(tab: BuildSheetTab): { brand?: string; event?: string } {
   const heading = tab.cells.find((cell) => /^scripting details\s*:?\s*$/i.test(cell.text));
   if (!heading) return {};
   const lines = tab.cells
@@ -471,42 +513,63 @@ export function scriptingHeader(tab: BuildSheetTab): { brand?: string; event?: s
 function mentionsName(text: string, name: string): boolean {
   const wanted = keywords(name);
   if (!wanted.length) return true;
-  const words = normalizeText(clean(text)).replace(/[^a-z0-9]+/g, ' ').split(' ').filter(Boolean)
+  // Short all-capital words are initials: "EMN" matches "Example Motors Network".
+  const initials = new Set(name.split(/[^A-Za-z]+/).filter((w) => /^[A-Z]{2,4}$/.test(w)).map((w) => w.toLowerCase()));
+  const filler = new Set(['and', 'of', 'the']);
+  const words = normalizeText(clean(text)).replace(/[^a-z0-9]+/g, ' ').split(' ').filter((w) => w && !filler.has(w))
     .map((word) => (word.length > 3 && word.endsWith('s') ? word.slice(0, -1) : word));
-  for (let start = 0; start < words.length; start += 1) {
-    if (words[start] !== wanted[0]) continue;
-    let at = start;
-    let found = true;
-    for (const word of wanted.slice(1)) {
-      const next = words.slice(at + 1, at + 5).indexOf(word);
-      if (next < 0) {
-        found = false;
-        break;
-      }
-      at += next + 1;
+  /** Index of the last word matching `word` (or its spelled-out initials) starting at `at`, or -1. */
+  const matchAt = (word: string, at: number): number => {
+    if (words[at] === word) return at;
+    if (initials.has(word) && at + word.length <= words.length && words.slice(at, at + word.length).map((w) => w[0]).join('') === word) {
+      return at + word.length - 1;
     }
-    if (found) return true;
+    return -1;
+  };
+  for (let start = 0; start < words.length; start += 1) {
+    let at = matchAt(wanted[0], start);
+    for (const word of wanted.slice(1)) {
+      if (at < 0) break;
+      let next = -1;
+      // The next name word may come up to 3 words later.
+      for (let i = at + 1; i <= at + 4 && i < words.length && next < 0; i += 1) next = matchAt(word, i);
+      at = next;
+    }
+    if (at >= 0) return true;
   }
   return false;
+}
+
+/**
+ * The other name a message uses for the dealer instead of the brand
+ * (e.g. "EXM North" when the brand is "EXAMPLE NORTH"), or '' when it
+ * uses the brand or names no dealer at all.
+ */
+function otherNameFor(tab: BuildSheetTab, text: string, brand?: string): string {
+  if (!brand || mentionsName(text, brand)) return '';
+  const dealer = tab.right.get('dealer name') ?? '';
+  return dealer && mentionsName(text, dealer) ? dealer : '';
 }
 
 /** 8. Ribit's email subject and body against the sheet's branding, event name and offers. */
 export function checkEmail(tab: BuildSheetTab, messages: RibitMessages): ContentResult[] {
   const results: ContentResult[] = [];
-  const { brand, event } = scriptingHeader(tab);
+  const { brand, event, aiSource } = scriptingHeader(tab);
   const offers = offerLines(tab).filter((line) => line.kind === 'offer');
   const hasEmailScript = tab.scripts.some((s) => s.kind === 'email');
+  const withSource = (note: string) => [note, aiSource].filter(Boolean).join('; ');
 
   if (messages.subject && (brand || event)) {
     const problems: string[] = [];
-    if (brand && !mentionsName(messages.subject, brand)) problems.push(`does not use the brand "${brand}"`);
+    const other = otherNameFor(tab, messages.subject, brand);
+    if (other) problems.push(`says "${other}" instead of the brand "${brand}"`);
     if (event && keywordCoverage(event, messages.subject) < 0.6) problems.push(`does not mention the event "${event}"`);
     results.push({
       field: 'Email subject',
       sheet: [brand && `brand: ${brand}`, event && `event: ${event}`].filter(Boolean).join(' · '),
       ribit: messages.subject,
       ok: !problems.length,
-      note: problems.length ? `Ribit's subject ${problems.join(' and ')}` : ''
+      note: withSource(problems.length ? `Ribit's subject ${problems.join(' and ')}` : '')
     });
   }
 
@@ -515,7 +578,8 @@ export function checkEmail(tab: BuildSheetTab, messages: RibitMessages): Content
       results.push({ field: 'Email body', sheet: '', ribit: messages.email, ok: false, notInSheet: true, note: 'Ribit sends an email; the build sheet has no email script, branding or offers to check it against' });
     } else if (brand || event || offers.length) {
       const problems: string[] = [];
-      if (brand && !mentionsName(messages.email, brand)) problems.push(`does not use the brand "${brand}"`);
+      const other = otherNameFor(tab, messages.email, brand);
+      if (other) problems.push(`says "${other}" instead of the brand "${brand}"`);
       if (event && keywordCoverage(event, messages.email) < 0.6) problems.push(`does not mention the event "${event}"`);
       const missingOffers = offers.filter(({ text }) => {
         const money = moneyIn(text);
@@ -529,7 +593,7 @@ export function checkEmail(tab: BuildSheetTab, messages: RibitMessages): Content
       });
       if (missingOffers.length) problems.push(`leaves out: ${missingOffers.map((o) => clean(o.text)).join('; ')}`);
       const checked = [brand && `brand: ${brand}`, event && `event: ${event}`, offers.length && `${offers.length} offers`].filter(Boolean).join(' · ');
-      results.push({ field: 'Email body', sheet: checked, ribit: messages.email, ok: !problems.length, note: problems.length ? `Ribit's email ${problems.join('; ')}` : '' });
+      results.push({ field: 'Email body', sheet: checked, ribit: messages.email, ok: !problems.length, note: withSource(problems.length ? `Ribit's email ${problems.join('; ')}` : '') });
     }
   }
   return results;
@@ -537,19 +601,20 @@ export function checkEmail(tab: BuildSheetTab, messages: RibitMessages): Content
 
 /** 9. Every Ribit message should use the brand name from the sheet's scripting details. */
 export function checkBranding(tab: BuildSheetTab, messages: RibitMessages): ContentResult[] {
-  const { brand } = scriptingHeader(tab);
+  const { brand, aiSource } = scriptingHeader(tab);
   if (!brand) return [];
   const sources = ribitSources(messages).filter((source) => !source.name.startsWith('follow-up'));
   if (!sources.length) return [];
-  const without = sources.filter((source) => !mentionsName(source.text, brand));
+  // A message that names no dealer at all is fine; one that names it another way is not.
+  const without = sources.filter((source) => otherNameFor(tab, source.text, brand));
   const dealer = tab.right.get('dealer name') ?? '';
-  const instead = dealer && without.some((source) => mentionsName(source.text, dealer)) ? ` (they say "${dealer}" instead)` : '';
+  const instead = without.length && dealer ? ` (they say "${dealer}" instead)` : '';
   return [{
     field: `Branding: ${brand}`,
     sheet: brand,
     ribit: without.length ? `not used in: ${without.map((s) => s.name).join(', ')}` : `used in: ${sources.map((s) => s.name).join(', ')}`,
     ok: without.length === 0,
-    note: without.length ? `the sheet's brand name is not used in Ribit's ${without.map((s) => s.name).join(', ')}${instead}` : ''
+    note: [without.length ? `the sheet's brand name is not used in Ribit's ${without.map((s) => s.name).join(', ')}${instead}` : '', aiSource].filter(Boolean).join('; ')
   }];
 }
 

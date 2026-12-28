@@ -218,11 +218,11 @@ test('email subject and body: branding, event name and offers from the scripting
   const [subject, body] = checkEmail(sheet, ribit);
   assert.equal(subject.field, 'Email subject');
   assert.equal(subject.ok, false);
-  assert.match(subject.note, /brand "EXAMPLE NORTH"/);
+  assert.match(subject.note, /says "EXM North" instead of the brand "EXAMPLE NORTH"/);
   assert.match(subject.note, /event "Holiday Sales Event"/);
   assert.equal(body.field, 'Email body');
   assert.equal(body.ok, false);
-  assert.match(body.note, /brand "EXAMPLE NORTH"/);
+  assert.match(body.note, /says "EXM North" instead of the brand "EXAMPLE NORTH"/);
   assert.match(body.note, /leaves out: 20% off genuine parts and accessories/);
   assert.doesNotMatch(body.note, /event/, 'the event name is in the email');
   const [branding] = checkBranding(sheet, ribit);
@@ -266,4 +266,13 @@ test('brand names must appear together, not as scattered words', async () => {
   assert.equal(checkBranding(sheet, together)[0].ok, true, 'two words in between are fine');
   const scattered = messages({ email: 'Happy holidays from EXM North! Offers on select Example models and more, see you in the North.' });
   assert.equal(checkBranding(sheet, scattered)[0].ok, false, 'the words appear, but not as the brand name');
+  const noDealer = messages({ subject: 'Your exclusive invitation' });
+  assert.equal(checkBranding(sheet, noDealer)[0].ok, true, 'a message that names no dealer is not a branding problem');
+});
+
+test('brand initials match the full name', async () => {
+  const { checkBranding } = await import('../src/content-check.js');
+  const sheet = tab([['F', 40, 'SCRIPTING DETAILS:'], ['F', 42, 'EMN NORTH']], { right: new Map([['dealer name', 'Example North']]) });
+  assert.equal(checkBranding(sheet, messages({ voice: 'on behalf of Example Motors Network North today' }))[0].ok, true, 'EMN = Example Motors Network');
+  assert.equal(checkBranding(sheet, messages({ voice: 'on behalf of Example North today' }))[0].ok, false, 'names the dealer another way');
 });

@@ -19,6 +19,8 @@ import { compareValues, normalizeText } from './compare.js';
 import { loadConfig, type Config, type FieldMapping } from './config.js';
 import { writeCsv, type Row } from './csv.js';
 import { readSheet, findSheetFile, SHEET_CSV, SHEET_XLSX } from './sheet.js';
+import { aiEnabled, aiFindings, type AiFindings } from './ai-extract.js';
+import { imageFindings } from './ai-images.js';
 import { downloadSheet, googleSessionTime, serviceAccountEmail } from './google-sheet.js';
 import { rm } from 'node:fs/promises';
 import { readBuildSheet, readValue, type BuildSheetTab } from './buildsheet.js';
@@ -348,6 +350,29 @@ async function writeSkipped(skipped: SkippedEntry[]): Promise<void> {
 }
 
 /**
+ * What the AI finds in a tab: unlabelled cells (ai-extract) and email or
+ * mailer images (ai-images). Scripts it finds are added to the tab's scripts
+ * when the rules found none of that kind.
+ */
+async function gatherAiFindings(tab: BuildSheetTab): Promise<AiFindings> {
+  const [cells, images] = await Promise.all([aiFindings(tab), imageFindings(tab)]);
+  for (const script of cells.scripts) {
+    if (!tab.scripts.some((s) => s.kind === script.kind)) tab.scripts.push({ kind: script.kind, text: script.value, aiCell: script.cell });
+  }
+  return {
+    ...cells,
+    // Brand and event name only from the campaign's own designs: a name in
+    // some other cell (a heading, the fine print) is not an instruction.
+    brand: images.brand,
+    eventName: images.eventName,
+    offers: [...cells.offers, ...images.offers],
+    // Slogans printed on a design are decoration, not copy Ribit must repeat.
+    taglines: cells.taglines,
+    eventDates: [...cells.eventDates, ...images.eventDates]
+  };
+}
+
+/**
  * Checks a build-sheet workbook Ribit-first: the campaigns are read from
  * Ribit (for every dealer named in the sheet), and each one is compared
  * with its build sheet tab. Ribit is the source of truth, so sheet tabs
@@ -409,6 +434,10 @@ async function runBuildSheetCheck(tabs: BuildSheetTab[], config: Config, campaig
           continue;
         }
         const { tab, how } = matches[0];
+        if (aiEnabled() && !tab.ai) {
+          onProgress?.({ done: i, total: selected.length, current: `${label} (AI is reading the sheet tab and its images)` });
+          tab.ai = await gatherAiFindings(tab);
+        }
         const result = await checkTab(session.page, config, tab, campaign.url, label, how);
         links.set(label, result.link);
         report.push(...result.rows);
