@@ -333,7 +333,7 @@ export function matchTab(tab: BuildSheetTab, campaigns: RibitCampaign[]): TabMat
   return { notInRibit: true, problem: `no Ribit campaign matched this tab's ${campaignName ? 'campaign name or ' : ''}month` };
 }
 
-export type ReportRow = [campaign: string, field: string, sheetValue: string, ribitValue: string, status: 'OK' | 'WRONG' | 'FIELD NOT FOUND' | 'NOT IN SHEET' | 'ERROR' | 'INFO', note: string];
+export type ReportRow = [campaign: string, field: string, sheetValue: string, ribitValue: string, status: 'OK' | 'WRONG' | 'FIELD NOT FOUND' | 'NOT CONFIRMED' | 'CONFIRMED' | 'ERROR' | 'INFO', note: string];
 
 /** True when both values are in the same equivalentValues group for this field. */
 export function areEquivalent(config: Pick<Config, 'equivalentValues'>, field: string, sheetValue: string, ribitValue: string): boolean {
@@ -367,7 +367,7 @@ const isRvmScheduleField = (field: (typeof BUILD_SHEET_FIELDS)[number]) => 'sect
 /**
  * Compares a tab with a Ribit campaign's details. Ribit is the source of
  * truth: a value set in Ribit that the sheet leaves blank is reported as
- * NOT IN SHEET, and the sheet's values are compared with Ribit's.
+ * NOT CONFIRMED, and the sheet's values are compared with Ribit's.
  */
 export function compareTab(config: Config, tab: BuildSheetTab, details: CampaignDetails, label: string): ReportRow[] {
   const rows: ReportRow[] = [];
@@ -393,7 +393,7 @@ export function compareTab(config: Config, tab: BuildSheetTab, details: Campaign
     // RECEPTION #" in a phone field): Ribit's value cannot be verified.
     if (!sheetValue || ((field.type === 'phone' || field.type === 'phones') && !/\d/.test(sheetValue))) {
       if (ribitValue && ribitValue.trim()) {
-        rows.push([label, field.name, '', ribitValue, 'NOT IN SHEET', 'set in Ribit, but the build sheet leaves this blank']);
+        rows.push([label, field.name, '', ribitValue, 'NOT CONFIRMED', 'set in Ribit, but the build sheet leaves this blank, so it is not confirmed yet']);
       }
       continue;
     }
@@ -432,12 +432,12 @@ export function compareTab(config: Config, tab: BuildSheetTab, details: Campaign
 
   if (rvmScheduleBlank) {
     const schedule = [...details.fields].filter(([key]) => key.startsWith('Scheduler Details > ')).map(([key, value]) => `${key.replace('Scheduler Details > ', '')}: ${value}`);
-    if (schedule.length) rows.push([label, 'RVM Drop Schedule', '', schedule.join('; '), 'NOT IN SHEET', 'Ribit schedules RVM drops, but the build sheet has no drop schedule']);
+    if (schedule.length) rows.push([label, 'RVM Drop Schedule', '', schedule.join('; '), 'NOT CONFIRMED', 'Ribit schedules RVM drops, but the build sheet has no drop schedule']);
   }
 
   // Messages: offers, figures, SMS days and event dates against Ribit's texts.
   for (const result of checkMessages(tab, details.messages)) {
-    rows.push([label, result.field, result.sheet, result.ribit, result.notInSheet ? 'NOT IN SHEET' : result.ok ? 'OK' : 'WRONG', result.note]);
+    rows.push([label, result.field, result.sheet, result.ribit, result.notInSheet ? 'NOT CONFIRMED' : result.ok ? 'OK' : 'WRONG', result.note]);
   }
   return rows;
 }

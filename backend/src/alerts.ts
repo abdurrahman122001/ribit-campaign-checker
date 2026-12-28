@@ -61,7 +61,8 @@ export async function readAlerts(): Promise<Alert[]> {
 export function problemsOf(rows: ReportRow[]): Record<string, string> {
   const problems: Record<string, string> = {};
   for (const [campaign, field, sheetValue, ribitValue, status, note] of rows) {
-    if (status === 'OK' || status === 'INFO') continue;
+    // Not confirmed yet is not wrong; confirmed items are fine.
+    if (status === 'OK' || status === 'INFO' || status === 'CONFIRMED' || status === 'NOT CONFIRMED') continue;
     const key = [campaign, field, status, sheetValue, ribitValue].join(' | ');
     const values = status === 'WRONG' ? `sheet "${sheetValue}" vs Ribit "${ribitValue || '(empty)'}"` : note;
     problems[key] = `${campaign} - ${field || 'campaign'}: ${status === 'WRONG' ? 'wrong' : status.toLowerCase()} (${values})`;

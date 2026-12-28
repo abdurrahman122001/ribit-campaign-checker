@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -63,6 +63,21 @@ test('deployed server: password sign-in, token required, CORS for the frontend o
     assert.equal(goodSession.status, 200);
     const file = await stat(join(dataDir, '.auth', 'ribit-session.json'));
     assert.equal(file.mode & 0o777, 0o600, 'session readable by the server user only');
+
+    // Confirming an item Ribit has but the sheet does not, with its source.
+    const url = 'https://app.ribit.ai/view-campaign-details/ABC';
+    await writeFile(join(dataDir, 'report.csv'), 'Campaign,Sheet tab,Ribit link,Field,Sheet value,Ribit value,Status,Note\n' +
+      `Example Event,Tab,${url},SMS messages,,Day 1: Hi there,NOT CONFIRMED,not confirmed yet\n`);
+    const post = (path: string, body: object) => fetch(`${base}${path}`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    assert.equal((await post('/api/confirm', { campaignUrl: url, field: 'SMS messages', ribitValue: 'Day 1: Hi there' })).status, 400, 'the source is required');
+    assert.equal((await post('/api/confirm', { campaignUrl: url, field: 'SMS messages', ribitValue: 'Day 1: Hi there', source: 'other' })).status, 400, '"other" needs a note');
+    assert.equal((await post('/api/confirm', { campaign: 'Example Event', campaignUrl: url, field: 'SMS messages', ribitValue: 'Day 1: Hi there', source: 'ribit', note: 'approved on a call' })).status, 200);
+    let report = await (await fetch(`${base}/api/report`, { headers: auth })).json();
+    assert.equal(report.rows[0].Status, 'CONFIRMED');
+    assert.match(report.rows[0].Note, /written by the ribit team .*approved on a call/);
+    assert.equal((await post('/api/unconfirm', { campaignUrl: url, field: 'SMS messages', ribitValue: 'Day 1: Hi there' })).status, 200);
+    report = await (await fetch(`${base}/api/report`, { headers: auth })).json();
+    assert.equal(report.rows[0].Status, 'NOT CONFIRMED', 'undo works');
   } finally {
     server.kill();
     await rm(dataDir, { recursive: true, force: true });

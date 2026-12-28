@@ -21,7 +21,8 @@ import { REPORT_FILE, inspectCampaign, interactiveLogin, readSkipped, runCheck, 
 import { GOOGLE_SESSION_FILE, connectGoogle, googleSessionTime, serviceAccountEmail, sheetId } from './google-sheet.js';
 import { loginWithPassword, submitCode } from './ribit-login.js';
 import { readConfigFile, saveConfig, validateConfig, type Config } from './config.js';
-import { readCsv } from './csv.js';
+import { readCsv, writeCsv } from './csv.js';
+import { CONFIRMATION_SOURCES, NOT_CONFIRMED_NOTE, confirmationKey, confirmedNote, removeConfirmation, saveConfirmation, type ConfirmationSource } from './confirmations.js';
 import { SHEET_CSV, SHEET_XLSX, findSheetFile, readSheet, readXlsx } from './sheet.js';
 import { readBuildSheet } from './buildsheet.js';
 
@@ -380,6 +381,45 @@ async function api(req: IncomingMessage, res: ServerResponse, path: string): Pro
     await saveConfig({ ...config, googleSheetUrl: link || null });
     const checking = link && ((await googleSessionTime()) || (await serviceAccountEmail())) ? await checkAllIfReady('sheet') : false;
     return send(res, 200, { googleSheetUrl: link || null, checking });
+  }
+
+  // Confirm (or undo) an item Ribit has but the build sheet does not, with
+  // where the dealer got it. Saved, and applied to the current report now.
+  if (method === 'POST' && (path === '/api/confirm' || path === '/api/unconfirm')) {
+    const body = JSON.parse(await readBody(req)) as { campaign?: string; campaignUrl?: string; field?: string; ribitValue?: string; source?: string; note?: string };
+    const campaignUrl = String(body.campaignUrl || '');
+    const field = String(body.field || '');
+    const ribitValue = String(body.ribitValue ?? '');
+    if (!/^https:\/\/app\.ribit\.ai\//.test(campaignUrl) || !field) return send(res, 400, { error: 'Missing the campaign or the item to confirm.' });
+    const key = confirmationKey(campaignUrl, field, ribitValue);
+    let confirmation = null;
+    if (path === '/api/confirm') {
+      const source = String(body.source || '') as ConfirmationSource;
+      if (!(source in CONFIRMATION_SOURCES)) return send(res, 400, { error: 'Say where the dealer got it from.' });
+      const note = String(body.note || '').trim().slice(0, 500);
+      if (source === 'other' && !note) return send(res, 400, { error: 'Add a short note on where it came from.' });
+      confirmation = { campaign: String(body.campaign || ''), campaignUrl, field, source, note, confirmedAt: new Date().toISOString() };
+      await saveConfirmation(key, confirmation);
+    } else {
+      await removeConfirmation(key);
+    }
+    // Update the matching row of the current report right away.
+    const updatedAt = await fileTime(REPORT_FILE);
+    if (updatedAt) {
+      const { columns, rows } = await readCsv(REPORT_FILE);
+      for (const row of rows) {
+        if (row['Ribit link'] !== campaignUrl || row.Field !== field || confirmationKey(campaignUrl, field, row['Ribit value'] ?? '') !== key) continue;
+        if (confirmation) {
+          row.Status = 'CONFIRMED';
+          row.Note = confirmedNote(confirmation);
+        } else if (row.Status === 'CONFIRMED') {
+          row.Status = 'NOT CONFIRMED';
+          row.Note = NOT_CONFIRMED_NOTE;
+        }
+      }
+      await writeCsv(REPORT_FILE, columns, rows.map((row) => columns.map((column) => row[column] ?? '')));
+    }
+    return send(res, 200, { confirmed: Boolean(confirmation), confirmation });
   }
 
   // Ribit login from the app's form. The password goes to Ribit's own login

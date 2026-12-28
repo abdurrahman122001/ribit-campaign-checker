@@ -20,6 +20,7 @@ import { loadConfig, type Config, type FieldMapping } from './config.js';
 import { writeCsv, type Row } from './csv.js';
 import { readSheet, findSheetFile, SHEET_CSV, SHEET_XLSX } from './sheet.js';
 import { aiEnabled, aiFindings, type AiFindings } from './ai-extract.js';
+import { applyConfirmations, readConfirmations } from './confirmations.js';
 import { imageFindings } from './ai-images.js';
 import { downloadSheet, googleSessionTime, serviceAccountEmail } from './google-sheet.js';
 import { rm } from 'node:fs/promises';
@@ -198,10 +199,10 @@ export async function inspect(url: string, options: { headed?: boolean } = {}): 
   }
 }
 
-// NOT IN SHEET: set in Ribit, but the build sheet leaves it blank (Ribit is the
-// source of truth, so this needs fixing). INFO: a sheet item with no matching
-// Ribit field, listed but not compared.
-export type Status = 'OK' | 'WRONG' | 'FIELD NOT FOUND' | 'NOT IN SHEET' | 'ERROR' | 'INFO';
+// NOT CONFIRMED: Ribit has it but the build sheet does not, so it cannot be
+// confirmed (not wrong); CONFIRMED: someone confirmed it on the dashboard and
+// said where it came from. INFO: a sheet item with no matching Ribit field.
+export type Status = 'OK' | 'WRONG' | 'FIELD NOT FOUND' | 'NOT CONFIRMED' | 'CONFIRMED' | 'ERROR' | 'INFO';
 export type ReportRow = [campaign: string, field: string, sheetValue: string, ribitValue: string, status: Status, note: string];
 
 /** Finds a mapped field's value on the page, or undefined when it is not there. */
@@ -365,6 +366,7 @@ async function gatherAiFindings(tab: BuildSheetTab): Promise<AiFindings> {
     // some other cell (a heading, the fine print) is not an instruction.
     brand: images.brand,
     eventName: images.eventName,
+    email: images.email,
     offers: [...cells.offers, ...images.offers],
     // Slogans printed on a design are decoration, not copy Ribit must repeat.
     taglines: cells.taglines,
@@ -425,7 +427,7 @@ async function runBuildSheetCheck(tabs: BuildSheetTab[], config: Config, campaig
       try {
         if (!matches.length) {
           links.set(label, { title: campaign.name, how: '', url: campaign.url, tab: '' });
-          report.push([label, 'Build sheet tab', '', campaign.name, 'NOT IN SHEET', 'this Ribit campaign has no tab in the build sheet (link one under "campaignLinks" in field-mapping.json if its tab has an unusual name)']);
+          report.push([label, 'Build sheet tab', '', campaign.name, 'NOT CONFIRMED', 'this Ribit campaign has no tab in the build sheet, so nothing in it is confirmed yet (link one under "campaignLinks" in field-mapping.json if its tab has an unusual name)']);
           continue;
         }
         if (matches.length > 1) {
@@ -453,6 +455,9 @@ async function runBuildSheetCheck(tabs: BuildSheetTab[], config: Config, campaig
   } finally {
     await session.close();
   }
+  // Items someone already confirmed on the dashboard (for this exact content).
+  const confirmed = applyConfirmations(report, (campaign) => links.get(campaign)?.url ?? '', await readConfirmations());
+  report.splice(0, report.length, ...confirmed);
   await writeReport(report, links);
   // Sheet tabs without a Ribit campaign are not part of the check at all.
   await writeSkipped([]);

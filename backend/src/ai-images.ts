@@ -136,6 +136,7 @@ export function imageContext(tab: BuildSheetTab, anchor: string): ImageContext {
 export async function imageFindings(tab: BuildSheetTab): Promise<{
   brand?: AiValue;
   eventName?: AiValue;
+  email?: AiValue;
   offers: AiValue[];
   taglines: AiValue[];
   eventDates: AiValue[];
@@ -166,6 +167,8 @@ export async function imageFindings(tab: BuildSheetTab): Promise<{
     const source = `the ${reading.kind} image at ${image.anchor}`;
     const value = (v: string): AiValue => ({ value: v, cell: source });
     if (reading.brand && !found.brand) found.brand = value(reading.brand);
+    // The email design's text, shown as the sheet's email (an email image wins over a mailer).
+    if ((reading.kind === 'email' || (reading.kind === 'mailer' && !found.email)) && reading.text.trim()) found.email = value(reading.text.trim());
     if (reading.eventName && !found.eventName) found.eventName = value(reading.eventName);
     found.offers.push(...reading.offers.map(value));
     found.taglines.push(...reading.taglines.map(value));

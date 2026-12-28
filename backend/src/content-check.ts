@@ -22,7 +22,7 @@ export interface ContentResult {
   ribit: string;
   ok: boolean;
   note: string;
-  /** Set in Ribit but not planned in the sheet (reported as NOT IN SHEET). */
+  /** Set in Ribit but not planned in the sheet (reported as NOT CONFIRMED). */
   notInSheet?: boolean;
 }
 
@@ -573,8 +573,12 @@ export function checkEmail(tab: BuildSheetTab, messages: RibitMessages): Content
     });
   }
 
+  const design = tab.ai?.email;
+  if (!messages.email && design && !hasEmailScript) {
+    results.push({ field: 'Email body', sheet: design.value, ribit: '', ok: false, note: `the sheet has an email design; Ribit sends no email; email design read by AI from ${design.cell}` });
+  }
   if (messages.email) {
-    if (!brand && !event && !offers.length && !hasEmailScript) {
+    if (!brand && !event && !offers.length && !hasEmailScript && !design) {
       results.push({ field: 'Email body', sheet: '', ribit: messages.email, ok: false, notInSheet: true, note: 'Ribit sends an email; the build sheet has no email script, branding or offers to check it against' });
     } else if (brand || event || offers.length) {
       const problems: string[] = [];
@@ -593,7 +597,10 @@ export function checkEmail(tab: BuildSheetTab, messages: RibitMessages): Content
       });
       if (missingOffers.length) problems.push(`leaves out: ${missingOffers.map((o) => clean(o.text)).join('; ')}`);
       const checked = [brand && `brand: ${brand}`, event && `event: ${event}`, offers.length && `${offers.length} offers`].filter(Boolean).join(' · ');
-      results.push({ field: 'Email body', sheet: checked, ribit: messages.email, ok: !problems.length, note: withSource(problems.length ? `Ribit's email ${problems.join('; ')}` : '') });
+      // Show the email itself when the sheet has its design (read from the image).
+      const sheetValue = design ? design.value : checked;
+      const designNote = design ? `email design read by AI from ${design.cell}; compared by ${checked || 'content'}` : '';
+      results.push({ field: 'Email body', sheet: sheetValue, ribit: messages.email, ok: !problems.length, note: [withSource(problems.length ? `Ribit's email ${problems.join('; ')}` : ''), designNote].filter(Boolean).join('; ') });
     }
   }
   return results;

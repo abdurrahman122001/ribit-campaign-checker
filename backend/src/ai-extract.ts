@@ -32,6 +32,8 @@ export interface AiFindings {
   fields: Record<string, AiValue>;
   brand?: AiValue;
   eventName?: AiValue;
+  /** The email (or mailer) design's full text, read from its image. */
+  email?: AiValue;
   offers: AiValue[];
   taglines: AiValue[];
   eventDates: AiValue[];

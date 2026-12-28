@@ -252,11 +252,11 @@ test('Ribit-first setup fields: Ribit-only values, a blank drop schedule, and em
   const rows = compareTab(config, sheet, details as any, 'Example Event');
   const row = (field: string) => rows.find((r) => r[1] === field);
   assert.equal(row('Campaign Type')![4], 'OK');
-  assert.deepEqual(row('Sales User Email')!.slice(2, 5), ['', 'sales@example.com', 'NOT IN SHEET'], 'set in Ribit, blank (template hint) in the sheet');
+  assert.deepEqual(row('Sales User Email')!.slice(2, 5), ['', 'sales@example.com', 'NOT CONFIRMED'], 'set in Ribit, blank (template hint) in the sheet');
   assert.equal(row('Appointment Alerts – SMS')![4], 'WRONG', 'email-only in Ribit while the sheet lists SMS numbers');
   assert.match(row('Appointment Alerts – SMS')![5], /no SMS alert numbers.*RVM,Email/);
   assert.equal(rows.filter((r) => r[1].startsWith('RVM Drops')).length, 0, 'a blank drop schedule is one row');
-  assert.deepEqual(row('RVM Drop Schedule')!.slice(3, 5), ['Monday (30): 9:30 AM - 2:30 PM; Interval: 10 Minutes', 'NOT IN SHEET']);
+  assert.deepEqual(row('RVM Drop Schedule')!.slice(3, 5), ['Monday (30): 9:30 AM - 2:30 PM; Interval: 10 Minutes', 'NOT CONFIRMED']);
 });
 
 test('brand names must appear together, not as scattered words', async () => {
