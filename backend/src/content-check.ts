@@ -450,7 +450,7 @@ export function checkSalesTitle(tab: BuildSheetTab, messages: RibitMessages): Co
 
 /**
  * The brand and event name the messages should use, from the sheet's
- * "SCRIPTING DETAILS:" block (e.g. "JAGUAR VANCOUVER", "Boxing Week Sales Event").
+ * "SCRIPTING DETAILS:" block (e.g. "EXAMPLE NORTH", "Holiday Sales Event").
  */
 export function scriptingHeader(tab: BuildSheetTab): { brand?: string; event?: string } {
   const heading = tab.cells.find((cell) => /^scripting details\s*:?\s*$/i.test(cell.text));
@@ -465,8 +465,8 @@ export function scriptingHeader(tab: BuildSheetTab): { brand?: string; event?: s
 
 /**
  * True when `text` uses the name: its words in order, at most 3 other words
- * apart ("JAGUAR VANCOUVER" is in "Jaguar Land Rover Vancouver", but not in
- * "Jaguar and Land Rover models ... JLR Vancouver").
+ * apart ("EXAMPLE NORTH" is in "Example Motors North", but not in
+ * "Example models ... EXM North").
  */
 function mentionsName(text: string, name: string): boolean {
   const wanted = keywords(name);
