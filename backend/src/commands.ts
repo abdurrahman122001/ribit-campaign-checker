@@ -196,8 +196,10 @@ export async function inspect(url: string, options: { headed?: boolean } = {}): 
   }
 }
 
-// INFO: a sheet item with no matching Ribit field, listed but not compared.
-export type Status = 'OK' | 'WRONG' | 'FIELD NOT FOUND' | 'ERROR' | 'INFO';
+// NOT IN SHEET: set in Ribit, but the build sheet leaves it blank (Ribit is the
+// source of truth, so this needs fixing). INFO: a sheet item with no matching
+// Ribit field, listed but not compared.
+export type Status = 'OK' | 'WRONG' | 'FIELD NOT FOUND' | 'NOT IN SHEET' | 'ERROR' | 'INFO';
 export type ReportRow = [campaign: string, field: string, sheetValue: string, ribitValue: string, status: Status, note: string];
 
 /** Finds a mapped field's value on the page, or undefined when it is not there. */
@@ -345,64 +347,88 @@ async function writeSkipped(skipped: SkippedEntry[]): Promise<void> {
   await writeFile(SKIPPED_FILE, JSON.stringify(skipped, null, 2));
 }
 
-/** Report rows for every tab of a build-sheet workbook. */
+/**
+ * Checks a build-sheet workbook Ribit-first: the campaigns are read from
+ * Ribit (for every dealer named in the sheet), and each one is compared
+ * with its build sheet tab. Ribit is the source of truth, so sheet tabs
+ * without a Ribit campaign are left out, and a Ribit campaign without a
+ * tab is reported.
+ */
 async function runBuildSheetCheck(tabs: BuildSheetTab[], config: Config, campaignName: string | undefined, onProgress?: (progress: CheckProgress) => void): Promise<CheckResult> {
-  const selected = campaignName ? tabs.filter((tab) => normalizeText(tab.name) === normalizeText(campaignName)) : tabs;
-  if (!selected.length) throw new Error(campaignName ? `No tab named "${campaignName}" in the sheet.` : 'The sheet has no campaign tabs.');
-
   const report: ReportRow[] = [];
-  const skipped: SkippedEntry[] = [];
-  // Tab label -> the Ribit campaign it was compared with (report columns).
+  // Ribit campaign label -> the tab it was compared with (report columns).
   const links = new Map<string, TabLink>();
   const session = await openSession();
-  // One campaigns-list search per dealer, shared by that dealer's tabs.
-  const byDealer = new Map<string, RibitCampaign[]>();
   try {
-    for (const [i, tab] of selected.entries()) {
-      const label = `${tab.name}${tab.hidden ? ' (hidden tab)' : ''}`;
+    // 1. The campaigns in Ribit, for every dealer the sheet names.
+    onProgress?.({ done: 0, total: 0, current: 'Reading campaigns from Ribit' });
+    const dealers = [...new Set(tabs.map((tab) => readValue(tab, { right: 'Dealer Name' })).filter(Boolean))];
+    const byDealer = new Map<string, RibitCampaign[]>();
+    const campaigns: RibitCampaign[] = [];
+    for (const dealer of dealers) {
+      const found = await searchCampaigns(session.page, dealer);
+      byDealer.set(normalizeText(dealer), found);
+      for (const campaign of found) if (!campaigns.some((c) => c.url === campaign.url)) campaigns.push(campaign);
+    }
+
+    // 2. Each Ribit campaign's build sheet tab.
+    const tabsFor = new Map<string, { tab: BuildSheetTab; how: string }[]>();
+    const pin = (url: string, tab: BuildSheetTab, how: string) => tabsFor.set(url, [...(tabsFor.get(url) ?? []), { tab, how }]);
+    for (const tab of tabs) {
+      const linked = config.campaignLinks?.[tab.name];
+      if (linked) {
+        if (!campaigns.some((c) => c.url === linked)) campaigns.push({ name: tab.name, master: '', created: '', url: linked });
+        pin(linked, tab, 'linked in field-mapping.json');
+        continue;
+      }
+      const dealer = readValue(tab, { right: 'Dealer Name' });
+      const match = dealer ? matchTab(tab, byDealer.get(normalizeText(dealer)) ?? []) : null;
+      if (match?.campaign) pin(match.campaign.url, tab, match.how ?? 'matched');
+    }
+
+    // 3. Check every Ribit campaign (or the one asked for).
+    const wanted = campaignName ? normalizeText(campaignName) : '';
+    const selected = wanted
+      ? campaigns.filter((c) => normalizeText(c.name).includes(wanted) || (tabsFor.get(c.url) ?? []).some(({ tab }) => normalizeText(tab.name) === wanted))
+      : campaigns;
+    if (!selected.length) throw new Error(campaignName ? `No Ribit campaign called "${campaignName}".` : 'Ribit has no campaigns for the dealers in this sheet.');
+
+    for (const [i, campaign] of selected.entries()) {
+      const label = campaign.name;
       onProgress?.({ done: i, total: selected.length, current: label });
+      const matches = tabsFor.get(campaign.url) ?? [];
       try {
-        const link = config.campaignLinks?.[tab.name];
-        let url = link;
-        let how = 'linked in field-mapping.json';
-        if (!url) {
-          const dealer = readValue(tab, { right: 'Dealer Name' });
-          if (!dealer) {
-            skipped.push({ name: label, reason: 'the tab has no Dealer Name, so it cannot be found in Ribit' });
-            continue;
-          }
-          if (!byDealer.has(normalizeText(dealer))) byDealer.set(normalizeText(dealer), await searchCampaigns(session.page, dealer));
-          const match = matchTab(tab, byDealer.get(normalizeText(dealer))!);
-          if (!match.campaign) {
-            // Not in Ribit: nothing to check. Several possible campaigns is
-            // a real problem: the campaign exists, but which one is unclear.
-            if (match.notInRibit) skipped.push({ name: label, reason: match.problem ?? 'no campaign in Ribit' });
-            else report.push([label, 'Finding the Ribit campaign', '', '', 'ERROR', match.problem ?? 'no matching Ribit campaign']);
-            continue;
-          }
-          url = match.campaign.url;
-          how = match.how ?? 'matched';
+        if (!matches.length) {
+          links.set(label, { title: campaign.name, how: '', url: campaign.url, tab: '' });
+          report.push([label, 'Build sheet tab', '', campaign.name, 'NOT IN SHEET', 'this Ribit campaign has no tab in the build sheet (link one under "campaignLinks" in field-mapping.json if its tab has an unusual name)']);
+          continue;
         }
-        const result = await checkTab(session.page, config, tab, url, label, how);
+        if (matches.length > 1) {
+          links.set(label, { title: campaign.name, how: '', url: campaign.url, tab: '' });
+          report.push([label, 'Build sheet tab', matches.map((m) => m.tab.name).join(', '), campaign.name, 'ERROR', `${matches.length} build sheet tabs match this Ribit campaign; link the right one under "campaignLinks" in field-mapping.json`]);
+          continue;
+        }
+        const { tab, how } = matches[0];
+        const result = await checkTab(session.page, config, tab, campaign.url, label, how);
         links.set(label, result.link);
         report.push(...result.rows);
       } catch (error) {
         if ((error as Error).name === 'LoginExpiredError') {
           await writeReport(report, links);
-          await writeSkipped(skipped);
           throw error;
         }
         report.push([label, '', '', '', 'ERROR', (error as Error).message]);
       }
     }
+    onProgress?.({ done: selected.length, total: selected.length, current: '' });
   } finally {
     await session.close();
   }
   await writeReport(report, links);
-  await writeSkipped(skipped);
-  onProgress?.({ done: selected.length, total: selected.length, current: '' });
+  // Sheet tabs without a Ribit campaign are not part of the check at all.
+  await writeSkipped([]);
   const counts = report.reduce<Record<string, number>>((acc, row) => ({ ...acc, [row[4]]: (acc[row[4]] ?? 0) + 1 }), {});
-  return { rows: report, counts, blockedRequests: session.blockedRequests.length, skipped };
+  return { rows: report, counts, blockedRequests: session.blockedRequests.length, skipped: [] };
 }
 
 /** Checks one campaign by name, or every campaign in the sheet, and writes report.csv. */
@@ -505,10 +531,10 @@ async function writeReport(report: ReportRow[], links?: Map<string, TabLink>): P
   }
   await writeCsv(
     REPORT_FILE,
-    ['Campaign', 'Ribit campaign', 'Ribit link', 'Field', 'Sheet value', 'Ribit value', 'Status', 'Note'],
+    ['Campaign', 'Sheet tab', 'Ribit link', 'Field', 'Sheet value', 'Ribit value', 'Status', 'Note'],
     report.map(([campaign, ...rest]) => {
       const link = links.get(campaign);
-      return [campaign, link ? `${link.title} (${link.how})` : '', link?.url ?? '', ...rest];
+      return [campaign, link?.tab ? `${link.tab}${link.how ? ` (${link.how})` : ''}` : '', link?.url ?? '', ...rest];
     })
   );
 }

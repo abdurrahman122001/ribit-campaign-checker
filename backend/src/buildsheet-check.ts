@@ -34,6 +34,8 @@ export const BUILD_SHEET_FIELDS: {
   ribit: string;
   type: FieldType;
   emptyWhenMissing?: boolean;
+  /** Ribit leaves the field off its page when it is not set; the note to show then. */
+  missingNote?: string;
   /** Takes the part of the sheet value to compare. */
   sheetPart?: (value: string) => string;
   /** Takes the part of the Ribit value to compare. */
@@ -44,8 +46,10 @@ export const BUILD_SHEET_FIELDS: {
   { name: 'AI Category', sheet: { right: 'AI Category' }, ribit: 'Campaign Details > Campaign Category', type: 'text' },
   { name: 'Appointment Type', sheet: { right: 'Appointment Type' }, ribit: 'Campaign Details > Appointment Type', type: 'text' },
   { name: 'Tracking #', sheet: { below: 'Tracking #' }, ribit: 'Campaign Details > Phone ID#', type: 'phone' },
-  { name: 'Appointment Alerts – Email', sheet: { list: 'Email Notifications' }, ribit: 'Campaign Details > Campaign Manager Emails', type: 'emails' },
-  { name: 'Appointment Alerts – SMS', sheet: { list: 'SMS Notifications' }, ribit: 'Campaign Details > Campaign Manager Phone Numbers', type: 'phones' },
+  // Ribit leaves these off the page when none are set (e.g. an email-only
+  // campaign has no alert phone numbers): that is a difference, not a missing field.
+  { name: 'Appointment Alerts – Email', sheet: { list: 'Email Notifications' }, ribit: 'Campaign Details > Campaign Manager Emails', type: 'emails', emptyWhenMissing: true, missingNote: 'Ribit has no alert emails set for this campaign' },
+  { name: 'Appointment Alerts – SMS', sheet: { list: 'SMS Notifications' }, ribit: 'Campaign Details > Campaign Manager Phone Numbers', type: 'phones', emptyWhenMissing: true, missingNote: 'Ribit has no SMS alert numbers set for this campaign' },
   { name: 'Master User Email', sheet: { right: 'Master User Email' }, ribit: 'Dealership Details > Email Address', type: 'text' },
   // Ribit's Dealership Details are the master admin user's: its email is the
   // Master User Email, and its contact number is the Master User Cell.
@@ -60,7 +64,8 @@ export const BUILD_SHEET_FIELDS: {
     sheet: { section: 'DROP STRATEGY - RVM', row: day.toUpperCase() } as SheetSource,
     ribit: `Scheduler Details > ${day}*`,
     type: 'timerange' as FieldType,
-    emptyWhenMissing: true
+    emptyWhenMissing: true,
+    missingNote: `Ribit has no drops scheduled on ${day}`
   })),
   { name: 'RVM Drops per Interval', sheet: { section: 'DROP STRATEGY - RVM', row: 'Drops per Interval' }, ribit: 'scheduler:drops', type: 'number', sheetPart: dropsPart(0) },
   { name: 'RVM Interval (minutes)', sheet: { section: 'DROP STRATEGY - RVM', row: 'Drops per Interval' }, ribit: 'Scheduler Details > Interval', type: 'number', sheetPart: dropsPart(1), ribitPart: firstNumber }
@@ -328,7 +333,7 @@ export function matchTab(tab: BuildSheetTab, campaigns: RibitCampaign[]): TabMat
   return { notInRibit: true, problem: `no Ribit campaign matched this tab's ${campaignName ? 'campaign name or ' : ''}month` };
 }
 
-export type ReportRow = [campaign: string, field: string, sheetValue: string, ribitValue: string, status: 'OK' | 'WRONG' | 'FIELD NOT FOUND' | 'ERROR' | 'INFO', note: string];
+export type ReportRow = [campaign: string, field: string, sheetValue: string, ribitValue: string, status: 'OK' | 'WRONG' | 'FIELD NOT FOUND' | 'NOT IN SHEET' | 'ERROR' | 'INFO', note: string];
 
 /** True when both values are in the same equivalentValues group for this field. */
 export function areEquivalent(config: Pick<Config, 'equivalentValues'>, field: string, sheetValue: string, ribitValue: string): boolean {
@@ -347,22 +352,44 @@ export interface TabLink {
   title: string;
   how: string;
   url: string;
+  /** The build sheet tab the campaign was compared with ('' when it has none). */
+  tab: string;
 }
 
 /** Compares one tab with its Ribit campaign. */
 export async function checkTab(page: Page, config: Config, tab: BuildSheetTab, campaignUrl: string, label: string, how: string): Promise<{ rows: ReportRow[]; link: TabLink }> {
   const details = await readCampaignDetails(page, campaignUrl);
+  return { rows: compareTab(config, tab, details, label), link: { title: details.title, how, url: campaignUrl, tab: tab.name } };
+}
+
+const isRvmScheduleField = (field: (typeof BUILD_SHEET_FIELDS)[number]) => 'section' in field.sheet && /drop strategy - rvm/i.test(field.sheet.section);
+
+/**
+ * Compares a tab with a Ribit campaign's details. Ribit is the source of
+ * truth: a value set in Ribit that the sheet leaves blank is reported as
+ * NOT IN SHEET, and the sheet's values are compared with Ribit's.
+ */
+export function compareTab(config: Config, tab: BuildSheetTab, details: CampaignDetails, label: string): ReportRow[] {
   const rows: ReportRow[] = [];
+  // A drop schedule left blank in the sheet is reported once, as a whole.
+  const rvmScheduleBlank = BUILD_SHEET_FIELDS.filter(isRvmScheduleField).every((field) => !readValue(tab, field.sheet));
   for (const field of BUILD_SHEET_FIELDS) {
+    if (rvmScheduleBlank && isRvmScheduleField(field)) continue;
     const fullValue = readValue(tab, field.sheet);
     const sheetValue = field.sheetPart ? field.sheetPart(fullValue) : fullValue;
-    // Blank in the sheet (or still a template hint such as "BDC # /
-    // RECEPTION #" in a phone field): nothing to verify.
-    if (!sheetValue || ((field.type === 'phone' || field.type === 'phones') && !/\d/.test(sheetValue))) continue;
     const rawRibit = ribitField(details.fields, field.ribit);
     const ribitValue = rawRibit !== undefined && field.ribitPart ? field.ribitPart(rawRibit) : rawRibit;
+    // Blank in the sheet (or still a template hint such as "BDC # /
+    // RECEPTION #" in a phone field): Ribit's value cannot be verified.
+    if (!sheetValue || ((field.type === 'phone' || field.type === 'phones') && !/\d/.test(sheetValue))) {
+      if (ribitValue && ribitValue.trim()) {
+        rows.push([label, field.name, '', ribitValue, 'NOT IN SHEET', 'set in Ribit, but the build sheet leaves this blank']);
+      }
+      continue;
+    }
     if (ribitValue === undefined && field.emptyWhenMissing) {
-      rows.push([label, field.name, sheetValue, '', 'WRONG', `Ribit "${field.ribit.replace(/\*$/, '')}" is not scheduled (no drops that day in Ribit)`]);
+      const outreach = details.fields.get('Campaign Details > Outreach Method');
+      rows.push([label, field.name, sheetValue, '', 'WRONG', `${field.missingNote ?? 'not set in Ribit'}${outreach ? ` (Ribit outreach method: ${outreach})` : ''}`]);
       continue;
     }
     if (ribitValue === undefined) {
@@ -393,9 +420,14 @@ export async function checkTab(page: Page, config: Config, tab: BuildSheetTab, c
     rows.push([label, field.name, value, '', 'INFO', note]);
   }
 
+  if (rvmScheduleBlank) {
+    const schedule = [...details.fields].filter(([key]) => key.startsWith('Scheduler Details > ')).map(([key, value]) => `${key.replace('Scheduler Details > ', '')}: ${value}`);
+    if (schedule.length) rows.push([label, 'RVM Drop Schedule', '', schedule.join('; '), 'NOT IN SHEET', 'Ribit schedules RVM drops, but the build sheet has no drop schedule']);
+  }
+
   // Messages: offers, figures, SMS days and event dates against Ribit's texts.
   for (const result of checkMessages(tab, details.messages)) {
-    rows.push([label, result.field, result.sheet, result.ribit, result.ok ? 'OK' : 'WRONG', result.note]);
+    rows.push([label, result.field, result.sheet, result.ribit, result.notInSheet ? 'NOT IN SHEET' : result.ok ? 'OK' : 'WRONG', result.note]);
   }
-  return { rows, link: { title: details.title, how, url: campaignUrl } };
+  return rows;
 }

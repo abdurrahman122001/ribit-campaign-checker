@@ -22,6 +22,8 @@ export interface ContentResult {
   ribit: string;
   ok: boolean;
   note: string;
+  /** Set in Ribit but not planned in the sheet (reported as NOT IN SHEET). */
+  notInSheet?: boolean;
 }
 
 const FOOTNOTE_MARKS = /[*†‡§¹²³]+/g;
@@ -244,10 +246,22 @@ export function sheetSmsDays(tab: BuildSheetTab): { day: number; text: string }[
 /** 3. The sheet's SMS days against Ribit's first SMS (day 1) and SMS follow-ups. */
 export function checkSmsSequence(tab: BuildSheetTab, messages: RibitMessages): ContentResult[] {
   const planned = sheetSmsDays(tab);
-  if (!planned.length) return [];
   const sent = new Map<number, string>();
   if (messages.sms) sent.set(1, messages.sms);
   for (const f of messages.followUps) if (f.type === 'SMS' && !sent.has(f.day)) sent.set(f.day, f.content);
+  if (!planned.length) {
+    // Ribit is the source of truth: SMS it sends that the sheet never planned.
+    if (!sent.size) return [];
+    const days = [...sent.keys()].sort((a, b) => a - b);
+    return [{
+      field: 'SMS messages',
+      sheet: '',
+      ribit: days.map((day) => `Day ${day}: ${sent.get(day)}`).join(' | '),
+      ok: false,
+      notInSheet: true,
+      note: `Ribit sends SMS on day ${days.join(', ')}; the build sheet has no SMS script`
+    }];
+  }
 
   const results: ContentResult[] = [];
   for (const { day, text } of planned) {
@@ -336,7 +350,11 @@ export function checkScripts(tab: BuildSheetTab, messages: RibitMessages): Conte
   const results: ContentResult[] = [];
   for (const [kind, label, actual] of [['rvm', 'Voice message (RVM)', messages.voice], ['email', 'Email', messages.email]] as const) {
     const script = tab.scripts.find((s) => s.kind === kind);
-    if (!script) continue;
+    if (!script) {
+      // The email is checked by checkEmail; a voice message the sheet never planned is reported here.
+      if (kind === 'rvm' && actual) results.push({ field: label, sheet: '', ribit: actual, ok: false, notInSheet: true, note: 'Ribit has a voice message; the build sheet has no RVM script' });
+      continue;
+    }
     const planned = scriptBody(script.text);
     if (!actual) {
       results.push({ field: label, sheet: planned, ribit: '', ok: false, note: `the sheet has a ${label.toLowerCase()} script; Ribit has none` });
@@ -379,11 +397,25 @@ const WEEK = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'
 /** 6. The sheet's follow-up schedule ("DROP STRATEGY - FOLLOW UP") against Ribit's follow-up send times. */
 export function checkFollowUpSchedule(tab: BuildSheetTab, messages: RibitMessages): ContentResult[] {
   const planned = tab.sections.get('drop strategy - follow up');
-  if (!planned) return [];
+  const blank = !planned || WEEK.every((day) => { const v = (planned.get(day.toLowerCase()) ?? '').trim(); return !v || isPlaceholderText(v); });
+  if (blank) {
+    const days = Object.entries(messages.followSchedule);
+    return days.length ? [{
+      field: 'Follow-up times',
+      sheet: '',
+      ribit: days.map(([day, times]) => `${day}: ${times}`).join('; '),
+      ok: false,
+      notInSheet: true,
+      note: 'Ribit sends follow-ups at these times; the build sheet has no follow-up schedule'
+    }] : [];
+  }
   const results: ContentResult[] = [];
   for (const day of WEEK) {
-    const sheetValue = (planned.get(day.toLowerCase()) ?? '').trim();
-    if (!sheetValue || isPlaceholderText(sheetValue)) continue;
+    const sheetValue = (planned!.get(day.toLowerCase()) ?? '').trim();
+    if (!sheetValue || isPlaceholderText(sheetValue)) {
+      if (messages.followSchedule[day]) results.push({ field: `Follow-up times ${day}`, sheet: '', ribit: messages.followSchedule[day], ok: false, notInSheet: true, note: `Ribit sends follow-ups on ${day}; the build sheet leaves ${day} blank` });
+      continue;
+    }
     const ribitValue = messages.followSchedule[day];
     if (!ribitValue) {
       results.push({ field: `Follow-up times ${day}`, sheet: sheetValue, ribit: '', ok: false, note: `the sheet schedules follow-ups on ${day}; Ribit sends none that day` });
@@ -416,6 +448,111 @@ export function checkSalesTitle(tab: BuildSheetTab, messages: RibitMessages): Co
   }];
 }
 
+/**
+ * The brand and event name the messages should use, from the sheet's
+ * "SCRIPTING DETAILS:" block (e.g. "JAGUAR VANCOUVER", "Boxing Week Sales Event").
+ */
+export function scriptingHeader(tab: BuildSheetTab): { brand?: string; event?: string } {
+  const heading = tab.cells.find((cell) => /^scripting details\s*:?\s*$/i.test(cell.text));
+  if (!heading) return {};
+  const lines = tab.cells
+    .filter((cell) => cell.column === heading.column && cell.row > heading.row && cell.row <= heading.row + 4)
+    .sort((a, b) => a.row - b.row)
+    .map((cell) => cell.text)
+    .filter((text) => !moneyIn(text).length && !percentsIn(text).length && !/^taglines?:?$/i.test(text));
+  return { brand: lines[0], event: lines[1] };
+}
+
+/**
+ * True when `text` uses the name: its words in order, at most 3 other words
+ * apart ("JAGUAR VANCOUVER" is in "Jaguar Land Rover Vancouver", but not in
+ * "Jaguar and Land Rover models ... JLR Vancouver").
+ */
+function mentionsName(text: string, name: string): boolean {
+  const wanted = keywords(name);
+  if (!wanted.length) return true;
+  const words = normalizeText(clean(text)).replace(/[^a-z0-9]+/g, ' ').split(' ').filter(Boolean)
+    .map((word) => (word.length > 3 && word.endsWith('s') ? word.slice(0, -1) : word));
+  for (let start = 0; start < words.length; start += 1) {
+    if (words[start] !== wanted[0]) continue;
+    let at = start;
+    let found = true;
+    for (const word of wanted.slice(1)) {
+      const next = words.slice(at + 1, at + 5).indexOf(word);
+      if (next < 0) {
+        found = false;
+        break;
+      }
+      at += next + 1;
+    }
+    if (found) return true;
+  }
+  return false;
+}
+
+/** 8. Ribit's email subject and body against the sheet's branding, event name and offers. */
+export function checkEmail(tab: BuildSheetTab, messages: RibitMessages): ContentResult[] {
+  const results: ContentResult[] = [];
+  const { brand, event } = scriptingHeader(tab);
+  const offers = offerLines(tab).filter((line) => line.kind === 'offer');
+  const hasEmailScript = tab.scripts.some((s) => s.kind === 'email');
+
+  if (messages.subject && (brand || event)) {
+    const problems: string[] = [];
+    if (brand && !mentionsName(messages.subject, brand)) problems.push(`does not use the brand "${brand}"`);
+    if (event && keywordCoverage(event, messages.subject) < 0.6) problems.push(`does not mention the event "${event}"`);
+    results.push({
+      field: 'Email subject',
+      sheet: [brand && `brand: ${brand}`, event && `event: ${event}`].filter(Boolean).join(' · '),
+      ribit: messages.subject,
+      ok: !problems.length,
+      note: problems.length ? `Ribit's subject ${problems.join(' and ')}` : ''
+    });
+  }
+
+  if (messages.email) {
+    if (!brand && !event && !offers.length && !hasEmailScript) {
+      results.push({ field: 'Email body', sheet: '', ribit: messages.email, ok: false, notInSheet: true, note: 'Ribit sends an email; the build sheet has no email script, branding or offers to check it against' });
+    } else if (brand || event || offers.length) {
+      const problems: string[] = [];
+      if (brand && !mentionsName(messages.email, brand)) problems.push(`does not use the brand "${brand}"`);
+      if (event && keywordCoverage(event, messages.email) < 0.6) problems.push(`does not mention the event "${event}"`);
+      const missingOffers = offers.filter(({ text }) => {
+        const money = moneyIn(text);
+        const percents = percentsIn(text);
+        if (money.length || percents.length) {
+          const m = moneyIn(messages.email);
+          const p = percentsIn(messages.email);
+          return !(money.every((v) => m.includes(v)) && percents.every((v) => p.includes(v)));
+        }
+        return keywordCoverage(text, messages.email) < 0.5;
+      });
+      if (missingOffers.length) problems.push(`leaves out: ${missingOffers.map((o) => clean(o.text)).join('; ')}`);
+      const checked = [brand && `brand: ${brand}`, event && `event: ${event}`, offers.length && `${offers.length} offers`].filter(Boolean).join(' · ');
+      results.push({ field: 'Email body', sheet: checked, ribit: messages.email, ok: !problems.length, note: problems.length ? `Ribit's email ${problems.join('; ')}` : '' });
+    }
+  }
+  return results;
+}
+
+/** 9. Every Ribit message should use the brand name from the sheet's scripting details. */
+export function checkBranding(tab: BuildSheetTab, messages: RibitMessages): ContentResult[] {
+  const { brand } = scriptingHeader(tab);
+  if (!brand) return [];
+  const sources = ribitSources(messages).filter((source) => !source.name.startsWith('follow-up'));
+  if (!sources.length) return [];
+  const without = sources.filter((source) => !mentionsName(source.text, brand));
+  const dealer = tab.right.get('dealer name') ?? '';
+  const instead = dealer && without.some((source) => mentionsName(source.text, dealer)) ? ` (they say "${dealer}" instead)` : '';
+  return [{
+    field: `Branding: ${brand}`,
+    sheet: brand,
+    ribit: without.length ? `not used in: ${without.map((s) => s.name).join(', ')}` : `used in: ${sources.map((s) => s.name).join(', ')}`,
+    ok: without.length === 0,
+    note: without.length ? `the sheet's brand name is not used in Ribit's ${without.map((s) => s.name).join(', ')}${instead}` : ''
+  }];
+}
+
 /** All message checks for a tab that has offers, taglines, scripts or event dates. */
 export function checkMessages(tab: BuildSheetTab, messages: RibitMessages): ContentResult[] {
   const offers = checkOffers(tab, messages);
@@ -429,6 +566,8 @@ export function checkMessages(tab: BuildSheetTab, messages: RibitMessages): Cont
     ...checkSheetScriptFigures(tab, messages),
     ...checkEventDates(tab, messages),
     ...checkFollowUpSchedule(tab, messages),
-    ...checkSalesTitle(tab, messages)
+    ...checkSalesTitle(tab, messages),
+    ...checkEmail(tab, messages),
+    ...checkBranding(tab, messages)
   ];
 }

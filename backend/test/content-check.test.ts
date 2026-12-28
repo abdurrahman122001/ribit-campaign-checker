@@ -125,9 +125,10 @@ test('4. event dates: October 22–25 is not in Ribit; F7 "Added" dates are igno
   assert.equal(checkEventDates(boxing, messages({ voice: 'our Holiday sales event from December 21st through the 31st' }))[0].ok, true);
 });
 
-test('a tab that planned no messages is not compared on figures', () => {
+test('a tab that planned no messages: no figure checks, but Ribit\'s voice message is reported as not in the sheet', () => {
   const empty = tab([['F', 36, 'See below for image inspiration. Must look more like'], ['F', 37, 'a photograph than AI.']]);
-  assert.deepEqual(checkMessages(empty, messages({ voice: 'savings of up to $50,000 and rates from 3.29%' })), []);
+  const results = checkMessages(empty, messages({ voice: 'savings of up to $50,000 and rates from 3.29%' }));
+  assert.deepEqual(results.map((r) => [r.field, r.notInSheet]), [['Voice message (RVM)', true]]);
 });
 
 test('5. voice script and figures in the sheet\'s scripts', async () => {
@@ -183,4 +184,86 @@ test('found offers show Ribit\'s own sentence, not just where it was found', () 
   assert.equal(spin.ribit, '"You can also enjoy 20% off genuine parts and accessories, plus spin and win with every purchase." (voice message)');
   const lease = results.find((r) => r.sheet.startsWith('lease payments'))!;
   assert.match(lease.ribit, /^"You may qualify for additional loyalty savings of up to \$10,000, lease payments starting from \$499 per month.*" \(voice message; also in SMS\)$/);
+});
+
+test('Ribit-first: SMS, follow-up times and email that the sheet never planned', async () => {
+  const { checkSmsSequence, checkFollowUpSchedule, checkEmail } = await import('../src/content-check.js');
+  const ribit = messages({
+    sms: 'Hi, it is Sam from Example Motors.',
+    followUps: [{ day: 3, type: 'SMS', content: 'Just checking in.' }],
+    followSchedule: { Monday: '10:00 AM - 6:00 PM' },
+    email: 'Hi, our event is on now.'
+  });
+  const empty = tab([]);
+  const sms = checkSmsSequence(empty, ribit);
+  assert.deepEqual(sms.map((r) => [r.field, r.notInSheet]), [['SMS messages', true]]);
+  assert.match(sms[0].note, /day 1, 3/);
+  assert.deepEqual(checkFollowUpSchedule(empty, ribit).map((r) => [r.field, r.notInSheet]), [['Follow-up times', true]]);
+  assert.deepEqual(checkEmail(empty, ribit).map((r) => [r.field, r.notInSheet]), [['Email body', true]]);
+});
+
+test('email subject and body: branding, event name and offers from the scripting details', async () => {
+  const { checkEmail, checkBranding, scriptingHeader } = await import('../src/content-check.js');
+  const sheet = tab([
+    ['F', 40, 'SCRIPTING DETAILS:'], ['F', 42, 'EXAMPLE NORTH'], ['F', 43, 'Holiday Sales Event'],
+    ['F', 45, 'Savings up to $50,000'], ['F', 46, '$1,000 trade-in enhancement credit'], ['F', 47, '20% off genuine parts and accessories']
+  ], { right: new Map([['dealer name', 'EXM North']]) });
+  assert.deepEqual(scriptingHeader(sheet), { brand: 'EXAMPLE NORTH', event: 'Holiday Sales Event' });
+  const ribit = messages({
+    voice: 'Hi, it is Sam on behalf of Example Motors North. Our Holiday Sales Event has savings of up to $50,000.',
+    sms: 'Hi, it is Sam from EXM North about our Holiday Sales Event.',
+    subject: 'A Holiday Note from EXM North',
+    email: 'Our Holiday Sales Event runs now. Savings of up to $50,000 and a $1,000 trade-in enhancement credit. EXM North'
+  });
+  const [subject, body] = checkEmail(sheet, ribit);
+  assert.equal(subject.field, 'Email subject');
+  assert.equal(subject.ok, false);
+  assert.match(subject.note, /brand "EXAMPLE NORTH"/);
+  assert.match(subject.note, /event "Holiday Sales Event"/);
+  assert.equal(body.field, 'Email body');
+  assert.equal(body.ok, false);
+  assert.match(body.note, /brand "EXAMPLE NORTH"/);
+  assert.match(body.note, /leaves out: 20% off genuine parts and accessories/);
+  assert.doesNotMatch(body.note, /event/, 'the event name is in the email');
+  const [branding] = checkBranding(sheet, ribit);
+  assert.equal(branding.ok, false);
+  assert.match(branding.ribit, /not used in: SMS, email, email subject/);
+  assert.match(branding.note, /they say "EXM North" instead/);
+});
+
+test('Ribit-first setup fields: Ribit-only values, a blank drop schedule, and email-only alerts', async () => {
+  const { compareTab } = await import('../src/buildsheet-check.js');
+  const config = { numberTolerance: 0.005, decimalSeparator: '.', dateOrder: { sheet: 'MDY', ribit: 'MDY' } } as any;
+  const sheet = tab([], {
+    right: new Map([['dealer name', 'EXM North'], ['campaign type', 'Sales'], ['sales user email', '(dealership@example.com)']]),
+    lists: new Map([['sms notifications', ['17785550100', '16045550101']]])
+  });
+  const details = {
+    title: 'Example Event, EXM North, Dec 1, Sam',
+    fields: new Map([
+      ['Campaign Details > Campaign Type', 'Sales'],
+      ['Campaign Details > Outreach Method', 'RVM,Email'],
+      ['Staff User Details > Email Address', 'sales@example.com'],
+      ['Scheduler Details > Monday (30)', '9:30 AM - 2:30 PM'],
+      ['Scheduler Details > Interval', '10 Minutes']
+    ]),
+    messages: messages({})
+  };
+  const rows = compareTab(config, sheet, details as any, 'Example Event');
+  const row = (field: string) => rows.find((r) => r[1] === field);
+  assert.equal(row('Campaign Type')![4], 'OK');
+  assert.deepEqual(row('Sales User Email')!.slice(2, 5), ['', 'sales@example.com', 'NOT IN SHEET'], 'set in Ribit, blank (template hint) in the sheet');
+  assert.equal(row('Appointment Alerts – SMS')![4], 'WRONG', 'email-only in Ribit while the sheet lists SMS numbers');
+  assert.match(row('Appointment Alerts – SMS')![5], /no SMS alert numbers.*RVM,Email/);
+  assert.equal(rows.filter((r) => r[1].startsWith('RVM Drops')).length, 0, 'a blank drop schedule is one row');
+  assert.deepEqual(row('RVM Drop Schedule')!.slice(3, 5), ['Monday (30): 9:30 AM - 2:30 PM; Interval: 10 Minutes', 'NOT IN SHEET']);
+});
+
+test('brand names must appear together, not as scattered words', async () => {
+  const { checkBranding } = await import('../src/content-check.js');
+  const sheet = tab([['F', 40, 'SCRIPTING DETAILS:'], ['F', 42, 'EXAMPLE NORTH'], ['F', 43, 'Holiday Sales Event']], { right: new Map([['dealer name', 'EXM North']]) });
+  const together = messages({ voice: 'Hi, this is Sam on behalf of Example Motors North.' });
+  assert.equal(checkBranding(sheet, together)[0].ok, true, 'two words in between are fine');
+  const scattered = messages({ email: 'Happy holidays from EXM North! Offers on select Example models and more, see you in the North.' });
+  assert.equal(checkBranding(sheet, scattered)[0].ok, false, 'the words appear, but not as the brand name');
 });
